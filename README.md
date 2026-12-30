@@ -58,5 +58,5 @@ Two connectors, both deny-by-default, both discovered the same way:
 - **Bilingual**: dashboard leads in English; ask-the-agent answers in the language of the question (EN/ID), via the OpenRouter connector.
 - **Check a program** (`GET /check?q=aave`): verdict + stamp from the last scan snapshot — the agent only judges what it actually scanned.
 - **Match my constraints** (`GET /match?skills=free%20no-kyc`): free / no-kyc / fresh / big over the scan snapshot; rejected programs stay visible with reasons.
-- **Voice brief** (`GET /voice`): Deepgram TTS through a Sprites connector, activates when Deepgram is connected; honest 503 with the brief text until then. Key never enters the Sprite.
+- **Voice brief** (`GET /voice`): Deepgram TTS (aura-2-thalia-en, MP3) through a Sprites connector — connected and live. Audio is cached per scan so repeat clicks do not re-bill. Key never enters the Sprite.
 - Tests 8/8. Video demo: `demo-video.mp4`.

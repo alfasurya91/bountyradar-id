@@ -104,9 +104,42 @@ def test_check_and_match():
     assert len(m["results"]) == 1 and m["results"][0]["name"] == "Alpha Perp"
 
 def test_voice_honest_when_not_connected():
-    agent._GATEWAYS["deepgram"] = ""
+    agent._GATEWAYS.pop("deepgram", None)
+    os.environ.pop("DEEPGRAM_GATEWAY_URL", None)
     audio, info = agent.voice_brief()
     assert audio is None and info["connected"] is False and "BountyRadar" in info["text"]
+    assert "deepgram" not in agent._GATEWAYS  # empty result must not be cached
+
+def test_gateway_connected_after_start_is_discovered():
+    # Regression: server probed Deepgram before it was connected and cached
+    # "" forever, so /voice stayed 503 after the user connected it.
+    agent._GATEWAYS.pop("deepgram", None)
+    os.environ["DEEPGRAM_GATEWAY_URL"] = "http://sprite.internal/v1/gateway/deepgram/test"
+    try:
+        assert agent.deepgram_gateway_url().endswith("/deepgram/test")
+    finally:
+        os.environ.pop("DEEPGRAM_GATEWAY_URL", None)
+        agent._GATEWAYS.pop("deepgram", None)
+
+def test_voice_audio_cached_per_brief():
+    calls = []
+    class R:
+        def read(self): return b"ID3-fake-mp3"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    orig = agent.urllib.request.urlopen
+    agent.urllib.request.urlopen = lambda req, timeout=0: (calls.append(req.full_url), R())[1]
+    agent._GATEWAYS["deepgram"] = "http://sprite.internal/v1/gateway/deepgram/test"
+    agent._VOICE_CACHE.clear()
+    try:
+        a1, i1 = agent.voice_brief()
+        a2, i2 = agent.voice_brief()
+        assert a1 == a2 == b"ID3-fake-mp3" and len(calls) == 1 and i2.get("cached")
+        assert "encoding=mp3" in calls[0]
+    finally:
+        agent.urllib.request.urlopen = orig
+        agent._GATEWAYS.pop("deepgram", None)
+        agent._VOICE_CACHE.clear()
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

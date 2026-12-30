@@ -134,7 +134,9 @@ def score(p, today=None):
 
 _GATEWAYS = {}
 def _discover_gateway(provider, env_name=None):
-    if provider in _GATEWAYS:
+    # Only cache hits: a connector connected after this long-running server
+    # started must be discovered on the next call, not stuck at "" forever.
+    if _GATEWAYS.get(provider):
         return _GATEWAYS[provider]
     base = os.environ.get(env_name, "").rstrip("/") if env_name else ""
     if not base:
@@ -146,7 +148,8 @@ def _discover_gateway(provider, env_name=None):
                 base = (d.get("connector") or {}).get("gateway_base_url", "").rstrip("/")
         except Exception:
             base = ""
-    _GATEWAYS[provider] = base
+    if base:
+        _GATEWAYS[provider] = base
     return base
 
 def gateway_url():
@@ -494,6 +497,8 @@ def match_skills(skills):
 def deepgram_gateway_url():
     return _discover_gateway("deepgram", "DEEPGRAM_GATEWAY_URL")
 
+_VOICE_CACHE = {}
+
 def voice_brief():
     """Spoken 20-second brief via the Deepgram Sprites connector (TTS).
     Activates only when the user connects Deepgram; until then it reports
@@ -507,11 +512,18 @@ def voice_brief():
     if not base:
         return None, {"connected": False, "text": text,
                       "note": "Deepgram connector not connected yet — connect it in the Fly dashboard to enable the voice brief."}
-    url = base + "/v1/speak?model=aura-2-thalia-en"
+    # Cache per brief text: repeat clicks must not re-bill Deepgram.
+    if _VOICE_CACHE.get("text") == text and _VOICE_CACHE.get("audio"):
+        return _VOICE_CACHE["audio"], {"connected": True, "text": text, "cached": True}
+    url = base + "/v1/speak?model=aura-2-thalia-en&encoding=mp3"
     req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return r.read(), {"connected": True, "text": text}
+            audio = r.read()
+        if not audio:
+            return None, {"connected": True, "text": text, "error": "empty audio from Deepgram"}
+        _VOICE_CACHE.update(text=text, audio=audio)
+        return audio, {"connected": True, "text": text}
     except Exception as e:
         return None, {"connected": True, "text": text, "error": str(e)[:200]}
