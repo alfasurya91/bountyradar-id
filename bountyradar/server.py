@@ -4,18 +4,20 @@
 GET /         dashboard: hero numbers, digest, run history, ask-the-agent box
 GET /run      rescan (cached: max 1 real scan per 10 minutes, protects credits)
 GET /ask?q=   Q&A over scan data via Sprites connector (rate-limited)
-GET /evidence machine-checkable proof: connector, last run, digest hash, no keys on Sprite
+GET /evidence machine-checkable proof: connectors (OpenRouter+Box), last run, digest hash, no keys on Sprite
+GET /box-archive live read-back of digest-latest.md straight from Box via connector
 GET /healthz  ok
 """
 import html, json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import agent
-from agent import run, ask, load_json, DIGEST, STATS, HISTORY
+from agent import run, ask, load_json, DIGEST, STATS, HISTORY, BOX_STATE
 
 _lock = threading.Lock()
 _last_scan = 0.0
 _ask_hits = []  # timestamps, global cap protects connector credits
+_box_cache = [0.0, None]
 SCAN_CACHE_S = 600
 ASK_PER_HOUR = 30
 
@@ -52,6 +54,20 @@ def page():
     checked = stats.get("checked", "?"); pay = stats.get("pay_to_submit", "?")
     new = stats.get("new", "?"); ts = stats.get("ts", "belum pernah")
     pct = f"{100*pay/checked:.1f}%" if isinstance(pay, int) and isinstance(checked, int) and checked else ""
+    box = load_json(BOX_STATE, {})
+    if box.get("ok"):
+        box_panel = f"""<div class=ask><h2>📦 Arsip Box (via Sprites connector)</h2>
+<p><small>Setiap digest diarsipkan ke folder Box <b>{html.escape(str(box.get('folder','')))}</b> sebagai
+<b>{html.escape(str(box.get('file_name','')))}</b> + <b>digest-latest.md</b>, lalu dibaca balik dari Box dan
+hash-nya dicocokkan. Token Box tidak masuk Sprite — gateway yang memasang kredensial OAuth.</small></p>
+<p>Arsip terakhir: {html.escape(str(box.get('archived_at','-')))} · ukuran {box.get('size','?')} byte ·
+read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') else 'tidak'}</b>
+(sha256 {html.escape(str(box.get('readback_sha256','-')))})<br>
+<small>Read-back dari Box: "{html.escape(str(box.get('readback_first_line','')))}"</small></p>
+<p><a class=btn href=/box-archive>Baca digest-latest.md langsung dari Box</a></p></div>"""
+    else:
+        box_panel = f"""<div class=ask><h2>📦 Arsip Box</h2>
+<p><small>Belum terarsip: {html.escape(str(box.get('error','menunggu run pertama sesudah Box connected')))}</small></p></div>"""
     rows = "".join(f"<tr><td>{html.escape(str(h.get('ts','')))}</td><td>{h.get('checked','?')}</td>"
                    f"<td>{h.get('pay_to_submit','?')}</td><td>{h.get('qualified','?')}</td>"
                    f"<td>{h.get('new','?')}</td><td>{'connector' if h.get('connector') else 'template'}</td></tr>"
@@ -61,7 +77,7 @@ def page():
 <div class=knit><div class=lights>🔴🟡🟢🔴🟡🟢🔴🟡🟢</div>
 <h1>🧶 BountyRadar ID</h1>
 <p>Personal agent di Fly Sprite buat satu bug bounty hunter Indonesia tanpa modal.
-Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan Bahasa Indonesia via Sprites connector.</p></div>
+Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan Bahasa Indonesia via Sprites connector OpenRouter, arsip digest harian ke Box via Sprites connector Box.</p></div>
 <main>
 <div class=hero>
 <div class=stat><b>{checked}</b><span>program dicek</span></div>
@@ -73,6 +89,7 @@ Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan B
 <p><small>Contoh: "Berapa program yang harus bayar untuk submit?" — dijawab dari data scan via Sprites connector OpenRouter, kunci API tidak masuk Sprite.</small></p>
 <input id=q placeholder="Tanya soal hasil scan..."> <button onclick=ask()>Tanya</button>
 <div id=ans></div></div>
+{box_panel}
 <h2>Digest terakhir</h2><pre>{html.escape(digest)}</pre>
 <p><a class=btn href=/run>Scan sekarang</a> <small>(hasil di-cache 10 menit, melindungi kredit connector)</small></p>
 <h2>Riwayat run (living evidence)</h2>
@@ -99,11 +116,16 @@ def evidence():
                       "gateway_configured": bool(agent.gateway_url()),
                       "api_key_on_sprite": False,
                       "note": "gateway attaches the credential; no Authorization header from this code"},
+        "box_connector": {"provider": "box", "via": "Sprites connector gateway",
+                          "gateway_configured": bool(agent.box_gateway_url()),
+                          "oauth_token_on_sprite": False,
+                          "archive": load_json(BOX_STATE, {}),
+                          "note": "daily digest archived to Box folder, read back and hash-verified"},
         "secret_env_vars_on_sprite": env_names,
         "last_run": stats,
         "runs_recorded": len(load_json(HISTORY, [])),
         "scan_schedule": "every 3 hours (Sprite automation) + cached manual /run",
-        "verify": ["curl /healthz", "curl /evidence", "open / and ask the agent a question"],
+        "verify": ["curl /healthz", "curl /evidence", "curl /box-archive", "open / and ask the agent a question"],
     }
 
 class H(BaseHTTPRequestHandler):
@@ -120,6 +142,23 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/healthz":
             self._send(b"ok", ctype="text/plain")
+        elif u.path == "/box-archive":
+            now = time.time()
+            with _lock:
+                fresh = _box_cache[1] is not None and now - _box_cache[0] < 60
+                cached = _box_cache[1]
+            if fresh:
+                self._send(cached, ctype="text/plain; charset=utf-8")
+            else:
+                back, state = agent.box_readback()
+                if back is None:
+                    self._send(f"Arsip Box belum tersedia: {state}", 503, "text/plain; charset=utf-8")
+                else:
+                    body = (f"(read-back langsung dari Box via Sprites connector, file digest-latest.md, "
+                            f"arsip {state.get('archived_at','?')})\n\n{back}")
+                    with _lock:
+                        _box_cache[0], _box_cache[1] = now, body
+                    self._send(body, ctype="text/plain; charset=utf-8")
         elif u.path == "/evidence":
             self._send(json.dumps(evidence(), indent=1, ensure_ascii=False), ctype="application/json")
         elif u.path == "/ask":

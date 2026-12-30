@@ -5,6 +5,8 @@ os.environ["BOUNTYRADAR_STATE"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_DIGEST"] = tempfile.mktemp(suffix=".md")
 os.environ["BOUNTYRADAR_HISTORY"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_STATS"] = tempfile.mktemp(suffix=".json")
+os.environ["BOUNTYRADAR_BOX_STATE"] = tempfile.mktemp(suffix=".json")
+os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
 import agent
 
 TODAY = date(2026, 12, 28)
@@ -37,7 +39,7 @@ def test_run_diff_and_digest():
 
 def test_connector_offline_fallback():
     os.environ.pop("CONNECTOR_GATEWAY_URL", None)
-    agent._GATEWAY = ""
+    agent._GATEWAYS["openrouter"] = ""
     text, how = agent.connector_summary(2, {"pay-to-submit": 1}, [])
     assert text is None and "template" in how
     a = agent.ask("berapa yang pay-to-submit?")
@@ -49,6 +51,47 @@ def test_history_and_stats():
     assert len(hist) >= 1 and hist[-1]["checked"] == 2
     stats = agent.load_json(agent.STATS, {})
     assert stats["pay_to_submit"] == 1 and stats["digest_sha256"]
+
+def test_box_archive_upsert_and_readback():
+    os.environ.pop("BOUNTYRADAR_BOX_ARCHIVE", None)
+    store = {"folders": {}, "files": {}}
+    def fake_api(method, path, payload=None, file_name=None, file_bytes=None, attributes=None):
+        if path.startswith("/2.0/folders/0/items"):
+            return 200, {"entries": list(store["folders"].values())}
+        if path == "/2.0/folders":
+            f = {"type": "folder", "id": "F1", "name": payload["name"]}
+            store["folders"]["F1"] = f; return 201, f
+        if path.startswith("/2.0/folders/F1/items"):
+            return 200, {"entries": list(store["files"].values())}
+        if path == "/upload/files/content":
+            fid = f"file{len(store['files'])+1}"
+            e = {"type": "file", "id": fid, "name": attributes["name"], "size": len(file_bytes)}
+            store["files"][fid] = dict(e, content=file_bytes.decode())
+            return 201, {"entries": [e]}
+        if path.startswith("/upload/files/") and path.endswith("/content"):
+            fid = path.split("/")[3]
+            store["files"][fid]["content"] = file_bytes.decode()
+            store["files"][fid]["size"] = len(file_bytes)
+            return 201, {"entries": [{k: v for k, v in store["files"][fid].items() if k != "content"}]}
+        if path.startswith("/2.0/files/") and path.endswith("/content"):
+            return 200, store["files"][path.split("/")[3]]["content"]
+        return 404, {"error": path}
+    real_api, real_gw = agent._box_api, agent.box_gateway_url
+    agent._box_api, agent.box_gateway_url = fake_api, lambda: "http://box.test"
+    try:
+        from datetime import datetime
+        now = datetime(2026, 12, 30, 10, 30, tzinfo=agent.WIB)
+        info = agent.archive_to_box("# Digest uji\nisi\n", now=now)
+        assert info["ok"] and info["file_name"] == "digest-2026-12-30.md", info
+        assert info["readback_matches_digest"] and info["readback_first_line"] == "# Digest uji"
+        assert {f["name"] for f in store["files"].values()} == {"digest-2026-12-30.md", "digest-latest.md"}
+        info2 = agent.archive_to_box("# Digest uji v2\n", now=now)  # same day -> new version, no dupes
+        assert info2["ok"] and len(store["files"]) == 2 and info2["readback_first_line"] == "# Digest uji v2"
+        back, _ = agent.box_readback()
+        assert back == "# Digest uji v2\n"
+    finally:
+        agent._box_api, agent.box_gateway_url = real_api, real_gw
+        os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

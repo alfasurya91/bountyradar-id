@@ -8,10 +8,13 @@ scores what is left for the hunter's two lanes (Solidity/EVM, Go/Rust
 node), and writes a digest in Bahasa Indonesia. The digest summary and the
 dashboard Q&A are generated through a Sprites connector (OpenRouter via
 the Sprites gateway — the API key never enters the Sprite; the gateway
-attaches the credential). Without a connector it falls back to a local
+attaches the credential). Every digest is also archived to Box through a
+second Sprites connector (Box OAuth, token off-Sprite): one file per day
+(digest-YYYY-MM-DD.md, new version each run) plus digest-latest.md in the
+"BountyRadar ID" folder, read back from Box and hash-verified. Without a connector it falls back to a local
 template so the agent still works offline, and says so honestly.
 """
-import hashlib, json, os, subprocess, sys, urllib.request, urllib.error
+import hashlib, json, os, subprocess, sys, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone, timedelta
 
 WIB = timezone(timedelta(hours=7))
@@ -19,6 +22,8 @@ STATE = os.environ.get("BOUNTYRADAR_STATE", "data/seen.json")
 DIGEST = os.environ.get("BOUNTYRADAR_DIGEST", "data/digest.md")
 HISTORY = os.environ.get("BOUNTYRADAR_HISTORY", "data/history.json")
 STATS = os.environ.get("BOUNTYRADAR_STATS", "data/stats.json")
+BOX_STATE = os.environ.get("BOUNTYRADAR_BOX_STATE", "data/box.json")
+BOX_FOLDER = os.environ.get("BOUNTYRADAR_BOX_FOLDER", "BountyRadar ID")
 LANES = ("solidity", "evm", "ethereum", "smart contract", "go ", "golang", "rust", "node", "client")
 OUT_LANES = ("solana", "move", "cairo", "clarity", "sui", "near")
 
@@ -126,24 +131,162 @@ def score(p, today=None):
     if p["venue"] == "Sherlock": s += 10
     return round(s, 1)
 
-_GATEWAY = None
-def gateway_url():
-    """Sprites connector gateway base URL. Env wins; otherwise discover via
-    sprite-env inside the Sprite. The API key never enters the Sprite."""
-    global _GATEWAY
-    if _GATEWAY is not None:
-        return _GATEWAY
-    base = os.environ.get("CONNECTOR_GATEWAY_URL", "").rstrip("/")
+_GATEWAYS = {}
+def _discover_gateway(provider, env_name=None):
+    if provider in _GATEWAYS:
+        return _GATEWAYS[provider]
+    base = os.environ.get(env_name, "").rstrip("/") if env_name else ""
     if not base:
         try:
-            out = subprocess.run(["sprite-env", "connectors", "find", "openrouter"],
+            out = subprocess.run(["sprite-env", "connectors", "find", provider],
                                  capture_output=True, timeout=15)
             d = json.loads(out.stdout.decode(errors="replace"))
-            base = (d.get("connector") or {}).get("gateway_base_url", "").rstrip("/")
+            if d.get("match") == "connected":
+                base = (d.get("connector") or {}).get("gateway_base_url", "").rstrip("/")
         except Exception:
             base = ""
-    _GATEWAY = base
+    _GATEWAYS[provider] = base
     return base
+
+def gateway_url():
+    """OpenRouter Sprites connector gateway. Env wins; otherwise discover
+    via sprite-env inside the Sprite. The API key never enters the Sprite."""
+    return _discover_gateway("openrouter", "CONNECTOR_GATEWAY_URL")
+
+def box_gateway_url():
+    """Box Sprites connector gateway (OAuth credential stays off-Sprite)."""
+    return _discover_gateway("box", "BOX_GATEWAY_URL")
+
+# --- Box archive -----------------------------------------------------------
+def _box_api(method, path, payload=None, file_name=None, file_bytes=None, attributes=None):
+    """One Box API call through the Sprites gateway. No Authorization header:
+    the gateway attaches the OAuth credential. Returns (status, parsed)
+    where parsed is dict for JSON, str for file content."""
+    base = box_gateway_url()
+    if not base:
+        return 0, {"error": "box gateway tidak ditemukan"}
+    url = base + path
+    headers = {}
+    data = None
+    if file_bytes is not None:
+        boundary = "----bountyradar" + uuid.uuid4().hex
+        parts = []
+        if attributes is not None:  # attributes must precede file (Box rule)
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n"
+                         f"{json.dumps(attributes)}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                     f"filename=\"{file_name}\"\r\nContent-Type: text/markdown\r\n\r\n".encode()
+                     + file_bytes + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        data = b"".join(parts)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except Exception as e:
+        return 0, {"error": str(e)}
+    text = raw.decode(errors="replace")
+    try:
+        return status, json.loads(text)
+    except Exception:
+        return status, text
+
+def _box_items(folder_id):
+    status, d = _box_api("GET", f"/2.0/folders/{folder_id}/items?limit=1000&fields=id,name,type,modified_at,size")
+    return d.get("entries", []) if status == 200 and isinstance(d, dict) else []
+
+def _box_folder_id():
+    for e in _box_items("0"):
+        if e.get("type") == "folder" and e.get("name") == BOX_FOLDER:
+            return e["id"]
+    status, d = _box_api("POST", "/2.0/folders", payload={"name": BOX_FOLDER, "parent": {"id": "0"}})
+    if status in (200, 201) and isinstance(d, dict) and d.get("id"):
+        return d["id"]
+    # 409: folder already exists (race) — id rides in context_info.conflicts
+    conflicts = ((d or {}).get("context_info") or {}).get("conflicts") or []
+    if conflicts and conflicts[0].get("id"):
+        return conflicts[0]["id"]
+    raise RuntimeError(f"buat folder Box gagal: HTTP {status} {str(d)[:200]}")
+
+def _box_upsert(folder_id, name, content_bytes):
+    """Create file or upload a new version if the name already exists."""
+    for e in _box_items(folder_id):
+        if e.get("type") == "file" and e.get("name") == name:
+            status, d = _box_api("POST", f"/upload/files/{e['id']}/content",
+                                 file_name=name, file_bytes=content_bytes)
+            if status in (200, 201):
+                return (d.get("entries") or [e])[0]
+            raise RuntimeError(f"upload versi Box {name} gagal: HTTP {status} {str(d)[:200]}")
+    status, d = _box_api("POST", "/upload/files/content", file_name=name,
+                         file_bytes=content_bytes,
+                         attributes={"name": name, "parent": {"id": folder_id}})
+    if status in (200, 201) and isinstance(d, dict) and d.get("entries"):
+        return d["entries"][0]
+    conflicts = ((d or {}).get("context_info") or {}).get("conflicts") or []
+    if status == 409 and conflicts and conflicts[0].get("id"):
+        fid = conflicts[0]["id"]
+        status, d = _box_api("POST", f"/upload/files/{fid}/content",
+                             file_name=name, file_bytes=content_bytes)
+        if status in (200, 201):
+            return (d.get("entries") or [{"id": fid, "name": name}])[0]
+    raise RuntimeError(f"upload Box {name} gagal: HTTP {status} {str(d)[:200]}")
+
+def archive_to_box(digest_text, now=None):
+    """Archive today's digest to Box via the Sprites connector, then read it
+    back from Box and verify the hash. Never raises: returns a status dict
+    that is stored in data/box.json and shown on the dashboard//evidence."""
+    now = now or datetime.now(WIB)
+    info = {"ok": False, "folder": BOX_FOLDER, "archived_at": now.strftime("%Y-%m-%d %H:%M WIB"),
+            "via": "Sprites connector Box (OAuth, token tidak masuk Sprite)"}
+    if os.environ.get("BOUNTYRADAR_BOX_ARCHIVE") == "0":
+        info["error"] = "arsip Box dimatikan (BOUNTYRADAR_BOX_ARCHIVE=0)"
+        return info
+    if not box_gateway_url():
+        info["error"] = "Box connector belum connected"
+        _write(BOX_STATE, json.dumps(info, indent=1, ensure_ascii=False))
+        return info
+    try:
+        folder_id = _box_folder_id()
+        day = now.strftime("%Y-%m-%d")
+        content = digest_text.encode()
+        daily = _box_upsert(folder_id, f"digest-{day}.md", content)
+        latest = _box_upsert(folder_id, "digest-latest.md", content)
+        status, back = _box_api("GET", f"/2.0/files/{daily['id']}/content")
+        if status != 200 or not isinstance(back, str):
+            raise RuntimeError(f"read-back Box gagal: HTTP {status}")
+        info.update({
+            "ok": True, "folder_id": folder_id,
+            "file_id": daily["id"], "file_name": daily.get("name", f"digest-{day}.md"),
+            "latest_file_id": latest["id"], "latest_file_name": "digest-latest.md",
+            "size": daily.get("size", len(content)),
+            "modified_at": daily.get("modified_at", ""),
+            "readback_sha256": hashlib.sha256(back.encode()).hexdigest()[:16],
+            "readback_matches_digest": back == digest_text,
+            "readback_first_line": back.splitlines()[0] if back.splitlines() else "",
+        })
+        info.pop("error", None)
+    except Exception as e:
+        info["error"] = str(e)[:300]
+    _write(BOX_STATE, json.dumps(info, indent=1, ensure_ascii=False))
+    return info
+
+def box_readback():
+    """Live read-back of digest-latest.md from Box (for the dashboard link)."""
+    state = load_json(BOX_STATE, {})
+    fid = state.get("latest_file_id") or state.get("file_id")
+    if not fid or not box_gateway_url():
+        return None, "belum ada arsip Box"
+    status, back = _box_api("GET", f"/2.0/files/{fid}/content")
+    if status == 200 and isinstance(back, str):
+        return back, state
+    return None, f"read-back Box gagal: HTTP {status}"
 
 def connector_chat(prompt, max_tokens=400):
     """One chat completion through the Sprites connector gateway.
@@ -234,9 +377,11 @@ def run(programs=None, today=None):
     text = "\n".join(lines) + "\n"
     _write(DIGEST, text)
     save_seen(seen | {p["slug"] for p in fresh})
+    box = archive_to_box(text, now=now)
     stats = {"ts": now_s, "checked": len(programs), "pay_to_submit": pay,
              "qualified": len(fresh), "new": len(new), "rejected": rejected,
              "connector": bool(summary), "connector_how": how,
+             "box_archive": box,
              "digest_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
     _write(STATS, json.dumps(stats, indent=1, ensure_ascii=False))
     hist = load_json(HISTORY, [])
@@ -277,6 +422,10 @@ DEMO = [
 ]
 
 if __name__ == "__main__":
-    r = run(programs=DEMO) if "--demo" in sys.argv else run()
+    if "--demo" in sys.argv:
+        os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
+        r = run(programs=DEMO)
+    else:
+        r = run()
     print(r["digest"])
     print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']} connector={r['connector']}]", file=sys.stderr)

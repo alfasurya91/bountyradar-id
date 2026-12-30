@@ -2,7 +2,7 @@
 
 **A personal agent that lives on a Fly.io Sprite and refuses to let one Indonesian hunter pay to submit.**
 
-Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent a question on the page, or verify it yourself: `curl …/evidence`, `curl …/healthz`.
+Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent a question on the page, or verify it yourself: `curl …/evidence`, `curl …/box-archive`, `curl …/healthz`.
 
 Built for Fly.io Hack-mas 2026 (Dec 26, 2026 – Jan 1, 2027). Runs on a Sprite, uses a Sprites connector.
 
@@ -17,7 +17,8 @@ Live scan 2026-12-30 10:11 WIB: **149 programs checked, 141 pay-to-submit (94.6%
 3. **Diffs** against `data/seen.json` on the Sprite's persistent disk, so it only alerts on genuinely new targets.
 4. **Scores** survivors (bounty size, freshness, KYC, venue) and writes a digest in Bahasa Indonesia.
 5. **Summarizes + answers via a Sprites connector**: the digest summary and the dashboard Q&A ("Tanya agent-nya") are generated through the OpenRouter connector over the Sprites gateway. The API key never enters the Sprite — the gateway attaches the credential, this code sends no Authorization header. Without a connector it falls back to a local template and says so in the digest.
-6. **Serves** a dashboard from the Sprite (stdlib only, threaded): hero numbers with a "DITOLAK: BAYAR DULU" stamp, ask-the-agent box, digest, run history. `GET /run` rescans but is cached 10 minutes and `/ask` is rate-limited, so visitors cannot burn the connector credits.
+6. **Archives every digest to Box** through a second Sprites connector (Box OAuth; the token never enters the Sprite): folder `BountyRadar ID`, one file per day (`digest-YYYY-MM-DD.md`, a new Box version on every 3-hour run) plus `digest-latest.md`. After uploading, the agent **reads the file back from Box** and hash-verifies it against the digest; the dashboard shows the archive status and `GET /box-archive` serves the live read-back straight from Box.
+7. **Serves** a dashboard from the Sprite (stdlib only, threaded): hero numbers with a "DITOLAK: BAYAR DULU" stamp, ask-the-agent box, digest, run history. `GET /run` rescans but is cached 10 minutes and `/ask` is rate-limited, so visitors cannot burn the connector credits.
 
 ## Verify it yourself
 
@@ -25,6 +26,7 @@ Live scan 2026-12-30 10:11 WIB: **149 programs checked, 141 pay-to-submit (94.6%
 curl https://http--bountyradar--default--bima-125.sprites.app/healthz    # ok
 curl https://http--bountyradar--default--bima-125.sprites.app/evidence   # connector, last run, digest hash, secret env vars on Sprite: []
 curl "https://http--bountyradar--default--bima-125.sprites.app/ask?q=Berapa%20yang%20pay-to-submit%3F"
+curl https://http--bountyradar--default--bima-125.sprites.app/box-archive   # digest-latest.md read back live from Box
 ```
 
 ## Run it
@@ -32,17 +34,19 @@ curl "https://http--bountyradar--default--bima-125.sprites.app/ask?q=Berapa%20ya
 ```bash
 python3 bountyradar/agent.py          # live scan -> data/digest.md
 python3 bountyradar/agent.py --demo   # sample data, shows the alert path
-python3 tests/test_agent.py           # 5 tests
+python3 tests/test_agent.py           # 6 tests
 cd bountyradar && PORT=8080 python3 server.py
 ```
 
-Verified 2026-12-30: tests 5/5 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
+Verified 2026-12-30: tests 6/6 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
 
 ## Connector setup (on the Sprite)
 
-1. Fly dashboard → your organization → **Connectors** → **Add connection** → **OpenRouter**, allow this Sprite (deny-by-default).
-2. Inside the Sprite the agent discovers the gateway itself: `sprite-env connectors find openrouter` → `gateway_base_url`. No env var, no key on disk.
-3. Calls go to `<gateway_base_url>/v1/chat/completions` with no Authorization header — the gateway adds the credential.
+Two connectors, both deny-by-default, both discovered the same way:
+
+1. Fly dashboard → your organization → **Connectors** → **Add connection** → **OpenRouter**, allow this Sprite. Repeat with **Box** (free account, OAuth "Continue with Box").
+2. Inside the Sprite the agent discovers each gateway itself: `sprite-env connectors find openrouter` / `sprite-env connectors find box` → `gateway_base_url`. No env var, no key or token on disk.
+3. OpenRouter calls go to `<gateway>/v1/chat/completions`; Box calls go to `<gateway>/2.0/folders/0/items`, `<gateway>/upload/files/content` (multipart, attributes before file), `<gateway>/2.0/files/FILE_ID/content` for read-back — all with no Authorization header, the gateway attaches the credential.
 
 ## Honest limits
 
