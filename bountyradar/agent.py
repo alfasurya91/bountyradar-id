@@ -24,7 +24,11 @@ HISTORY = os.environ.get("BOUNTYRADAR_HISTORY", "data/history.json")
 STATS = os.environ.get("BOUNTYRADAR_STATS", "data/stats.json")
 BOX_STATE = os.environ.get("BOUNTYRADAR_BOX_STATE", "data/box.json")
 BOX_FOLDER = os.environ.get("BOUNTYRADAR_BOX_FOLDER", "BountyRadar ID")
-PROGRAMS = os.environ.get("BOUNTYRADAR_PROGRAMS", "data/programs.json")
+# Canonical snapshot path: repo-root data/, regardless of cwd. The Sprite
+# automation runs from the repo root while the server runs from bountyradar/;
+# a cwd-relative default silently split writer and reader (stale snapshot).
+PROGRAMS = os.environ.get("BOUNTYRADAR_PROGRAMS") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "programs.json")
 LANES = ("solidity", "evm", "ethereum", "smart contract", "go ", "golang", "rust", "node", "client")
 OUT_LANES = ("solana", "move", "cairo", "clarity", "sui", "near")
 
@@ -102,22 +106,157 @@ def scan_sherlock():
     return out
 
 def qualify(p, today=None, max_age_days=14, min_bounty=10000):
-    """Hard filters. Returns (ok, reason)."""
+    """Tiered verdict. Hard rejects only: pay-to-submit, paused, invite-only.
+    Age and bounty size are score/tier factors, NOT hard filters — an old
+    free program is a watchlist opportunity with picked-clean risk, not
+    trash. Returns (ok, reason): ok=True means free+active (fresh target
+    or watchlist); reason says which tier and why."""
     if p["pay_to_submit"]: return False, "pay-to-submit"
     if p["paused"]: return False, "paused"
     if p["invite_only"]: return False, "invite-only"
-    if (p["max_bounty"] or 0) < min_bounty: return False, f"max ${p['max_bounty']} < ${min_bounty}"
     hint = p.get("scope_hint", "")
     if hint and any(x in hint for x in OUT_LANES) and not any(x in hint for x in LANES):
         return False, "di luar lane (Solana/Move/Cairo)"
+    notes = []
+    if (p["max_bounty"] or 0) < min_bounty:
+        notes.append(f"max ${p['max_bounty']} < ${min_bounty}")
     if p.get("launch"):
         try:
             d = datetime.fromisoformat(p["launch"]).date()
             today = today or datetime.now(WIB).date()
-            if (today - d).days > max_age_days: return False, f"launch {p['launch']} > {max_age_days} hari"
+            age = (today - d).days
+            if age > max_age_days:
+                notes.append(f"launch {p['launch']} ({age} hari, risiko sudah dipanen/duplikat)")
         except ValueError:
             pass
+    if notes:
+        return True, "watchlist: " + "; ".join(notes)
     return True, "lolos"
+
+def opportunity_card(p, today=None):
+    """Opportunity Intelligence card: exact listing facts + why it fits the
+    hunter + the honest risk. Scope is labelled unknown when the listing
+    payload carries none — never invented."""
+    today = today or datetime.now(WIB).date()
+    age = None
+    if p.get("launch"):
+        try: age = (today - datetime.fromisoformat(p["launch"]).date()).days
+        except ValueError: pass
+    why = []
+    if not p["pay_to_submit"]: why.append("free to submit ($0 fee)")
+    if not p["kyc"]: why.append("no KYC")
+    if (p["max_bounty"] or 0) >= 100000: why.append("big max bounty")
+    if age is not None and age <= 14: why.append(f"fresh launch ({age}d)")
+    risk = []
+    if age is not None and age > 14: risk.append(f"old program ({age}d): likely picked clean, duplicate-report risk — verify scope still pays")
+    if p["kyc"]: risk.append("KYC required for payout")
+    if not (p.get("scope_hint") or "").strip(): risk.append("scope not in listing payload — verify on official page")
+    return {"name": p["name"], "venue": p["venue"], "max_bounty": p["max_bounty"],
+            "launch": p["launch"], "age_days": age, "kyc": p["kyc"],
+            "fee": "pay-to-submit" if p["pay_to_submit"] else "$0 (free)",
+            "scope": (p.get("scope_hint") or "").strip() or "unknown — verify on official page",
+            "why_fits": why, "risk": risk, "url": p["url"],
+            "score": score(p, today=today), "verdict": qualify(p, today=today)[1],
+            "scoring": scoring_breakdown(p, today=today)}
+
+def scoring_breakdown(p, today=None):
+    """AI Opportunity Scoring, transparent: every point explained.
+    Deterministic over listing facts (no black box, no invented scope)."""
+    today = today or datetime.now(WIB).date()
+    bounty_pts = round(min(40, (p["max_bounty"] or 0) / 2500), 1)
+    fresh_pts = 0.0
+    if p.get("launch"):
+        try:
+            age = (today - datetime.fromisoformat(p["launch"]).date()).days
+            fresh_pts = round(40 / (1 + age / 7), 1)
+        except ValueError:
+            pass
+    kyc_pts = 0 if p["kyc"] else 10
+    venue_pts = 10 if p["venue"] == "Sherlock" else 0
+    total = round(bounty_pts + fresh_pts + kyc_pts + venue_pts, 1)
+    grade = "A" if total >= 70 else ("B" if total >= 50 else ("C" if total >= 30 else "D"))
+    return {"total": total, "grade": grade,
+            "components": {"bounty_size": bounty_pts, "freshness": fresh_pts,
+                           "no_kyc": kyc_pts, "venue": venue_pts},
+            "max_possible": 100}
+
+def hunting_plan(p, today=None):
+    """Hunting Plan Generator: a concrete, honest plan from listing facts.
+    Scope-specific steps start with verification because the listing
+    payload carries no scope — the plan never invents contracts."""
+    c = opportunity_card(p, today=today)
+    return {"program": c["name"], "venue": c["venue"], "grade": c["scoring"]["grade"],
+            "score": c["score"], "url": c["url"],
+            "scope": ["Open the official listing and copy the exact in-scope contracts/repos",
+                      "Confirm $0 submission fee and payout asset on the official page",
+                      "Check duplicate-report policy and known-issues list before hunting"],
+            "bug_classes": ["access control / missing authorization",
+                            "accounting & rounding (shares, fees, rewards)",
+                            "oracle / price manipulation assumptions",
+                            "reentrancy & callback ordering",
+                            "upgrade / initializer / proxy admin paths",
+                            "signature replay & nonce handling"],
+            "tools": ["Foundry (forge test, fork tests)", "Slither static analysis",
+                      "manual code reading of in-scope contracts"],
+            "steps": ["1. Verify scope, fee, KYC, duplicates (human)",
+                      "2. Map invariants: what must never break",
+                      "3. Form attack hypotheses per bug class",
+                      "4. Write a failing PoC test locally / on a fork",
+                      "5. Validate real impact + exact numbers",
+                      "6. Fresh duplicate re-check, then human approval to submit — agent never submits"],
+            "risk": c["risk"], "why_fits": c["why_fits"]}
+
+def plan_for(query, programs=None):
+    progs = programs if programs is not None else load_programs()
+    q = (query or "").strip().lower()
+    hits = [p for p in progs if q and q in (p.get("name","") + " " + p.get("slug","")).lower()]
+    if not hits:
+        return {"found": False, "answer": f"'{query}' is not in the last scan — no plan invented for unscanned programs."}
+    return {"found": True, "plan": hunting_plan(hits[0])}
+
+def monitor_diff(old, new):
+    """Smart Monitoring: what changed between two scan snapshots —
+    new/removed programs, reward changes, fee/paused flips."""
+    old_by = {p["slug"]: p for p in old}; new_by = {p["slug"]: p for p in new}
+    changes = []
+    for slug in sorted(new_by.keys() - old_by.keys()):
+        changes.append({"type": "new_program", "name": new_by[slug]["name"]})
+    for slug in sorted(old_by.keys() - new_by.keys()):
+        changes.append({"type": "removed_program", "name": old_by[slug]["name"]})
+    for slug in sorted(old_by.keys() & new_by.keys()):
+        o, n = old_by[slug], new_by[slug]
+        if (o.get("max_bounty") or 0) != (n.get("max_bounty") or 0):
+            changes.append({"type": "reward_change", "name": n["name"],
+                            "from": o.get("max_bounty"), "to": n.get("max_bounty")})
+        if bool(o.get("pay_to_submit")) != bool(n.get("pay_to_submit")):
+            changes.append({"type": "fee_flip", "name": n["name"],
+                            "pay_to_submit": bool(n.get("pay_to_submit"))})
+        if bool(o.get("paused")) != bool(n.get("paused")):
+            changes.append({"type": "paused_flip", "name": n["name"], "paused": bool(n.get("paused"))})
+    return changes
+
+def readiness():
+    """Hunter Readiness Score: is the hunter+agent system ready to hunt?
+    Transparent components over live state, /100."""
+    stats = load_json(STATS, {}); box = load_json(BOX_STATE, {})
+    hist = load_json(HISTORY, [])
+    connectors = sum(1 for fn in (gateway_url, box_gateway_url, deepgram_gateway_url, pinecone_gateway_url) if fn())
+    parts = {
+        "scan_freshness": 25 if stats.get("checked") else 0,
+        "connectors_live": round(25 * connectors / 4),  # Pinecone not connected yet: honest deduction
+        "evidence_archived": 20 if box.get("ok") and box.get("readback_matches_digest") else 0,
+        "watchlist_ranked": 15 if stats.get("watchlist") else 0,
+        "run_history": min(15, round(1.5 * len(hist))),
+    }
+    return {"score": sum(parts.values()), "max": 100, "components": parts,
+            "note": "readiness of the hunting system, not a promise of findings or money"}
+
+def watchlist(programs=None, today=None):
+    """Free+active programs that are not fresh targets, ranked by score."""
+    progs = programs if programs is not None else load_programs()
+    cards = [opportunity_card(p, today=today) for p in progs
+             if qualify(p, today=today)[0] and qualify(p, today=today)[1] != "lolos"]
+    return sorted(cards, key=lambda c: -c["score"])
 
 def score(p, today=None):
     s = 0
@@ -125,7 +264,7 @@ def score(p, today=None):
     if p.get("launch"):
         try:
             age = ((today or datetime.now(WIB).date()) - datetime.fromisoformat(p["launch"]).date()).days
-            s += max(0, 40 - age * 3)
+            s += 40 / (1 + age / 7)  # freshness decays, never fully zero: 33d beats 2048d
         except ValueError:
             pass
     if not p["kyc"]: s += 10
@@ -262,6 +401,12 @@ def archive_to_box(digest_text, now=None):
         content = digest_text.encode()
         daily = _box_upsert(folder_id, f"digest-{day}.md", content)
         latest = _box_upsert(folder_id, "digest-latest.md", content)
+        watch_cards = watchlist()
+        watch_md = "# Watchlist gratis-aktif — evidence per opportunity\n\n" + "\n".join(
+            f"## {c['name']} ({c['venue']})\n- max ${c['max_bounty']:,} launch {c['launch']} ({c['age_days']} hari) KYC={'ya' if c['kyc'] else 'tidak'} fee {c['fee']}\n"
+            f"- scope: {c['scope']}\n- why fits: {'; '.join(c['why_fits']) or '-'}\n- risk: {'; '.join(c['risk']) or '-'}\n- {c['url']}"
+            for c in watch_cards) + "\n"
+        watch_file = _box_upsert(folder_id, "watchlist-latest.md", watch_md.encode())
         status, back = _box_api("GET", f"/2.0/files/{daily['id']}/content")
         if status != 200 or not isinstance(back, str):
             raise RuntimeError(f"read-back Box gagal: HTTP {status}")
@@ -269,6 +414,7 @@ def archive_to_box(digest_text, now=None):
             "ok": True, "folder_id": folder_id,
             "file_id": daily["id"], "file_name": daily.get("name", f"digest-{day}.md"),
             "latest_file_id": latest["id"], "latest_file_name": "digest-latest.md",
+            "watchlist_file_id": watch_file["id"], "watchlist_file_name": "watchlist-latest.md", "watchlist_count": len(watch_cards),
             "size": daily.get("size", len(content)),
             "modified_at": daily.get("modified_at", ""),
             "readback_sha256": hashlib.sha256(back.encode()).hexdigest()[:16],
@@ -337,6 +483,9 @@ def _write(path, text):
 def save_seen(seen, path=STATE):
     _write(path, json.dumps(sorted(seen), indent=1))
 
+def load_programs():
+    return load_json(PROGRAMS, [])
+
 def load_json(path, default):
     try:
         with open(path) as f: return json.load(f)
@@ -359,12 +508,14 @@ def run(programs=None, today=None):
         p = dict(p, score=score(p, today=today), is_new=p["slug"] not in seen)
         fresh.append(p)
     fresh.sort(key=lambda x: -x["score"])
-    new = [p for p in fresh if p["is_new"]]
+    targets = [p for p in fresh if qualify(p, today=today)[1] == "lolos"]
+    watch = [p for p in fresh if qualify(p, today=today)[1] != "lolos"]
+    new = [p for p in targets if p["is_new"]]
     now = datetime.now(WIB)
     now_s = now.strftime("%Y-%m-%d %H:%M WIB")
     pay = rejected.get("pay-to-submit", 0)
     lines = [f"# BountyRadar ID — {now_s}", "",
-             f"Dicek {len(programs)} program, lolos filter {len(fresh)}, BARU {len(new)}.",
+             f"Dicek {len(programs)} program, target segar lolos {len(targets)}, watchlist gratis-aktif {len(watch)}, BARU {len(new)}.",
              f"Ditolak: " + (", ".join(f"{k} x{v}" for k, v in sorted(rejected.items())) or "-"), ""]
     summary, how = connector_summary(len(programs), rejected, new)
     lines += [f"## Ringkasan agent ({how})",
@@ -376,18 +527,32 @@ def run(programs=None, today=None):
             lines.append(f"- **{p['name']}** ({p['venue']}) max ${p['max_bounty']:,} launch {p['launch'] or '?'} "
                          f"skor {p['score']} KYC={'ya' if p['kyc'] else 'tidak'} — {p['url']}")
     else:
-        lines.append("Tidak ada target baru yang lolos filter. Diam lebih baik daripada laporan kosong.")
+        lines.append("Tidak ada target segar baru. Diam lebih baik daripada laporan kosong.")
+    if watch:
+        lines += ["", f"## Watchlist gratis-aktif ({len(watch)}) — bukan target segar, risiko dipanen/duplikat"]
+        for p in watch:
+            c = opportunity_card(p, today=today)
+            lines.append(f"- **{c['name']}** max ${c['max_bounty']:,} launch {c['launch']} ({c['age_days']} hari) "
+                         f"KYC={'ya' if c['kyc'] else 'tidak'} fee {c['fee']} skor {c['score']} — {'; '.join(c['risk'])} — {c['url']}")
     lines += ["", "_Entry/bounty bukan uang. Verifikasi scope dan fee di halaman resmi sebelum kerja._"]
     text = "\n".join(lines) + "\n"
     _write(DIGEST, text)
+    prev_snapshot = load_programs()
+    changes = monitor_diff(prev_snapshot, programs) if prev_snapshot else []
+    if changes:
+        lines += ["", f"## Smart Monitoring: {len(changes)} perubahan sejak scan lalu"]
+        for ch in changes[:15]:
+            lines.append(f"- {ch['type']}: {ch['name']}" + (f" ${ch.get('from')} -> ${ch.get('to')}" if ch['type']=='reward_change' else ""))
+        text = "\n".join(lines) + "\n"
+        _write(DIGEST, text)
     _write(PROGRAMS, json.dumps([{**{k: p.get(k) for k in ("venue","slug","name","max_bounty","launch","pay_to_submit","paused","invite_only","kyc","url","scope_hint")},
                                   "verdict": qualify(p, today=today)[1]} for p in programs], indent=1, ensure_ascii=False))
-    save_seen(seen | {p["slug"] for p in fresh})
+    save_seen(seen | {p["slug"] for p in targets})
     box = archive_to_box(text, now=now)
     stats = {"ts": now_s, "checked": len(programs), "pay_to_submit": pay,
-             "qualified": len(fresh), "new": len(new), "rejected": rejected,
+             "qualified": len(targets), "watchlist": len(watch), "new": len(new), "rejected": rejected,
              "connector": bool(summary), "connector_how": how,
-             "box_archive": box,
+             "box_archive": box, "monitoring_changes": changes,
              "digest_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
     _write(STATS, json.dumps(stats, indent=1, ensure_ascii=False))
     hist = load_json(HISTORY, [])
@@ -440,8 +605,6 @@ if __name__ == "__main__":
 
 
 # --- Interactive checks for judges -----------------------------------------
-def load_programs():
-    return load_json(PROGRAMS, [])
 
 def check_program(query):
     """Look a program up in the last scan snapshot and show the verdict.
@@ -460,7 +623,7 @@ def check_program(query):
         v = p.get("verdict", "?")
         out.append({"name": p["name"], "venue": p["venue"], "max_bounty": p["max_bounty"],
                     "launch": p["launch"], "pay_to_submit": p["pay_to_submit"], "kyc": p["kyc"],
-                    "verdict": v, "stamp": "DITOLAK: BAYAR DULU" if v == "pay-to-submit" else ("LOLOS" if v == "lolos" else "DITOLAK"),
+                    "verdict": v, "stamp": "DITOLAK: BAYAR DULU" if v == "pay-to-submit" else ("LOLOS" if v == "lolos" else ("WATCHLIST" if v.startswith("watchlist") else "DITOLAK")),
                     "url": p["url"]})
     return {"found": True, "results": out}
 
@@ -527,3 +690,62 @@ def voice_brief():
         return audio, {"connected": True, "text": text}
     except Exception as e:
         return None, {"connected": True, "text": text, "error": str(e)[:200]}
+
+# --- Fee math + Pinecone partner memory ------------------------------------
+def fee_math(fee_usd, programs=None):
+    """What pay-to-submit would cost the hunter, with exact scan numbers.
+    Pure math over the last snapshot — no invented fee: the judge picks
+    the per-report fee, we multiply by the real rejected count."""
+    progs = programs if programs is not None else load_programs()
+    pay = sum(1 for p in progs if p.get("pay_to_submit"))
+    try:
+        fee = max(0.0, min(float(fee_usd), 10000.0))
+    except (TypeError, ValueError):
+        fee = 15.0
+    return {"fee_per_report_usd": fee, "pay_to_submit_programs": pay,
+            "scanned": len(progs), "cost_to_submit_everywhere_usd": round(fee * pay, 2),
+            "note": "fee is judge-chosen; program count is from the last real scan"}
+
+def pinecone_gateway_url():
+    return _discover_gateway("pinecone", "PINECONE_GATEWAY_URL")
+
+def pinecone_status():
+    """Pinecone partner connector status, honest until connected.
+    When connected, proves the gateway with a control-plane index list;
+    semantic search over digests activates only once an index exists —
+    never claimed before it is real."""
+    base = pinecone_gateway_url()
+    if not base:
+        return {"connected": False, "provider": "pinecone",
+                "note": "Pinecone connector not connected yet — connect it in the Fly dashboard to enable semantic memory over digests."}
+    req = urllib.request.Request(base + "/indexes", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode(errors="replace"))
+        indexes = [i.get("name") for i in d.get("indexes", [])] if isinstance(d, dict) else []
+        return {"connected": True, "provider": "pinecone", "indexes": indexes,
+                "note": "gateway live; semantic digest memory activates once the bountyradar index is created"}
+    except Exception as e:
+        return {"connected": True, "provider": "pinecone", "error": str(e)[:200],
+                "note": "connector present but index list failed — reported honestly, not faked"}
+
+
+def transcribe(audio_bytes, content_type="audio/webm"):
+    """Speech-to-text via the Deepgram Sprites connector (two-way voice:
+    judge speaks, agent answers from scan data). Honest when not connected.
+    Returns (text, info)."""
+    base = deepgram_gateway_url()
+    if not base:
+        return None, {"connected": False, "note": "Deepgram connector not connected yet."}
+    if not audio_bytes or len(audio_bytes) > 2_000_000:
+        return None, {"connected": True, "error": "audio empty or over 2MB cap"}
+    url = base + "/v1/listen?model=nova-3&smart_format=true"
+    req = urllib.request.Request(url, data=audio_bytes,
+                                 headers={"Content-Type": content_type or "audio/webm"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            d = json.loads(r.read().decode(errors="replace"))
+        alt = d["results"]["channels"][0]["alternatives"][0]
+        return (alt.get("transcript") or "").strip(), {"connected": True, "confidence": alt.get("confidence")}
+    except Exception as e:
+        return None, {"connected": True, "error": str(e)[:200]}

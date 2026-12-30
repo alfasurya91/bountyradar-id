@@ -21,8 +21,11 @@ def test_filters():
     assert not agent.qualify(P(pay_to_submit=True), today=TODAY)[0]
     assert not agent.qualify(P(paused=True), today=TODAY)[0]
     assert not agent.qualify(P(invite_only=True), today=TODAY)[0]
-    assert not agent.qualify(P(max_bounty=5000), today=TODAY)[0]
-    assert not agent.qualify(P(launch="2026-11-01"), today=TODAY)[0]
+    # age + bounty are tier/score factors, not hard filters
+    ok, why = agent.qualify(P(max_bounty=5000), today=TODAY)
+    assert ok and why.startswith("watchlist")
+    ok, why = agent.qualify(P(launch="2026-11-01"), today=TODAY)
+    assert ok and why.startswith("watchlist")
     assert not agent.qualify(P(scope_hint="solana"), today=TODAY)[0]
     assert agent.qualify(P(kyc=True), today=TODAY)[0]  # KYC ok untuk payout nyata
 
@@ -84,9 +87,9 @@ def test_box_archive_upsert_and_readback():
         info = agent.archive_to_box("# Digest uji\nisi\n", now=now)
         assert info["ok"] and info["file_name"] == "digest-2026-12-30.md", info
         assert info["readback_matches_digest"] and info["readback_first_line"] == "# Digest uji"
-        assert {f["name"] for f in store["files"].values()} == {"digest-2026-12-30.md", "digest-latest.md"}
+        assert {f["name"] for f in store["files"].values()} == {"digest-2026-12-30.md", "digest-latest.md", "watchlist-latest.md"}
         info2 = agent.archive_to_box("# Digest uji v2\n", now=now)  # same day -> new version, no dupes
-        assert info2["ok"] and len(store["files"]) == 2 and info2["readback_first_line"] == "# Digest uji v2"
+        assert info2["ok"] and len(store["files"]) == 3 and info2["readback_first_line"] == "# Digest uji v2"
         back, _ = agent.box_readback()
         assert back == "# Digest uji v2\n"
     finally:
@@ -140,6 +143,81 @@ def test_voice_audio_cached_per_brief():
         agent.urllib.request.urlopen = orig
         agent._GATEWAYS.pop("deepgram", None)
         agent._VOICE_CACHE.clear()
+
+def test_fee_math_exact():
+    progs = [P(slug="a", pay_to_submit=True), P(slug="b", pay_to_submit=True), P(slug="c")]
+    d = agent.fee_math(15, programs=progs)
+    assert d["pay_to_submit_programs"] == 2 and d["cost_to_submit_everywhere_usd"] == 30.0
+    assert agent.fee_math("bukan-angka", programs=progs)["fee_per_report_usd"] == 15.0
+    assert agent.fee_math(999999, programs=progs)["fee_per_report_usd"] == 10000.0
+
+def test_pinecone_honest_when_not_connected():
+    agent._GATEWAYS.pop("pinecone", None)
+    os.environ.pop("PINECONE_GATEWAY_URL", None)
+    # locally sprite-env is absent, so discovery must fail honestly
+    if not agent.pinecone_gateway_url():
+        d = agent.pinecone_status()
+        assert d["connected"] is False and "not connected" in d["note"]
+
+def test_watchlist_cards_and_tiers():
+    progs = [P(slug="fresh", name="Fresh"), P(slug="old", name="Old Free", launch="2021-05-22", max_bounty=2000000),
+             P(slug="fee3", name="Fee", pay_to_submit=True), P(slug="paused1", name="Paused", paused=True)]
+    r = agent.run(programs=progs, today=TODAY)
+    assert r["qualified"] == 1 and r["watchlist"] == 1 and r["new"] == 1
+    assert "Watchlist gratis-aktif (1)" in r["digest"] and "Old Free" in r["digest"]
+    cards = agent.watchlist(programs=progs, today=TODAY)
+    assert len(cards) == 1 and cards[0]["name"] == "Old Free" and cards[0]["fee"].startswith("$0")
+    assert any("picked clean" in x for x in cards[0]["risk"])
+    assert agent.check_program("old free")["results"][0]["stamp"] == "WATCHLIST"
+
+def test_transcribe_honest_and_mock():
+    agent._GATEWAYS.pop("deepgram", None)
+    os.environ.pop("DEEPGRAM_GATEWAY_URL", None)
+    text, info = agent.transcribe(b"fake")
+    if not agent.deepgram_gateway_url():
+        assert text is None and info["connected"] is False
+    class R:
+        def read(self): return b'{"results":{"channels":[{"alternatives":[{"transcript":"how many charge a fee","confidence":0.99}]}]}}'
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    orig = agent.urllib.request.urlopen
+    agent.urllib.request.urlopen = lambda req, timeout=0: R()
+    agent._GATEWAYS["deepgram"] = "http://sprite.internal/v1/gateway/deepgram/test"
+    try:
+        text, info = agent.transcribe(b"fake-audio", "audio/webm")
+        assert text == "how many charge a fee" and info["connected"]
+        assert agent.transcribe(b"x" * 2_000_001)[0] is None
+    finally:
+        agent.urllib.request.urlopen = orig
+        agent._GATEWAYS.pop("deepgram", None)
+
+def test_script_entrypoint_loads_all_defs():
+    # Regression: __main__ sits mid-file; run() as a script must not hit
+    # NameError from defs below it (watchlist -> load_programs broke Box).
+    import subprocess, tempfile
+    env = dict(os.environ)
+    for k in ("BOUNTYRADAR_STATE","BOUNTYRADAR_DIGEST","BOUNTYRADAR_HISTORY","BOUNTYRADAR_STATS","BOUNTYRADAR_BOX_STATE","BOUNTYRADAR_PROGRAMS"):
+        env[k] = tempfile.mktemp()
+    env["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
+    agent_path = os.path.join(os.path.dirname(__file__), "..", "bountyradar", "agent.py")
+    r = subprocess.run([sys.executable, agent_path, "--demo"], capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, r.stderr[-500:]
+    assert "Demo Perp" in r.stdout
+
+def test_scoring_plan_monitoring_readiness():
+    old = P(slug="old", name="Old Free", launch="2021-05-22", max_bounty=2000000)
+    bd = agent.scoring_breakdown(old, today=TODAY)
+    assert bd["components"]["bounty_size"] == 40 and bd["grade"] in "ABCD"
+    assert abs(bd["total"] - sum(bd["components"].values())) < 0.2
+    plan = agent.hunting_plan(old, today=TODAY)
+    assert plan["bug_classes"] and plan["tools"] and "human approval" in plan["steps"][-1]
+    assert not agent.plan_for("tidak-ada-xyz", programs=[old])["found"]
+    changes = agent.monitor_diff([old], [dict(old, max_bounty=1000000, pay_to_submit=True),
+                                         P(slug="baru2", name="Baru2")])
+    types = {c["type"] for c in changes}
+    assert types == {"reward_change", "fee_flip", "new_program"}, changes
+    r = agent.readiness()
+    assert 0 <= r["score"] <= 100 and sum(r["components"].values()) == r["score"]
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

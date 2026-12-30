@@ -1,8 +1,8 @@
 # BountyRadar ID 🧶 — 149 programs scanned, 141 pay-to-submit (94.6%), 0 passed
 
-**A personal agent that lives on a Fly.io Sprite and refuses to let one Indonesian hunter pay to submit.**
+**Don't pay to hunt. Find the right target. Hunt smarter.** A personal agent on a Fly.io Sprite for one Indonesian hunter with no capital.
 
-Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent a question on the page, or verify it yourself: `curl …/evidence`, `curl …/box-archive`, `curl …/healthz`.
+Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent, check a program, drag the fee slider, play the voice brief. Verify it yourself: `curl …/evidence`, `curl …/box-archive`, `curl '…/fee?fee=15'`, `curl …/healthz`. Demo thread on X: https://x.com/deviivanaswqb/status/2138133227097542805 (cover) + https://x.com/deviivanaswqb/status/2138136072437588223 (video).
 
 Built for Fly.io Hack-mas 2026 (Dec 26, 2026 – Jan 1, 2027). Runs on a Sprite, uses a Sprites connector.
 
@@ -13,7 +13,7 @@ Live scan 2026-12-30 10:11 WIB: **149 programs checked, 141 pay-to-submit (94.6%
 ## What it does
 
 1. **Scans** Immunefi (149 programs, parsed from the public listing payload) and Sherlock contests (public API) — no accounts, no keys for scanning. A Sprite automation runs it every 3 hours (`17 */3 * * *` Asia/Jakarta); every run is recorded in `data/history.json` and shown on the dashboard.
-2. **Hard-filters** pay-to-submit, paused, invite-only, max bounty < $10,000, launch older than 14 days, and out-of-lane stacks (Solana/Move/Cairo). KYC is allowed — it is fine for a real payout.
+2. **Hard-rejects only** pay-to-submit, paused, invite-only, and out-of-lane stacks. Age and bounty size are **score/tier factors, not hard filters**: 7 free active programs (Lido Lend, Lido, Raydium, Sei, Polygon, Immunefi, edgeX) sit on a ranked **watchlist** with picked-clean risk stated, instead of being thrown away by a 14-day rule. KYC is allowed — it is fine for a real payout. Workflow: Discover → Filter → Verify → Rank → Brief → Human approval; the agent never submits, pays, or signs.
 3. **Diffs** against `data/seen.json` on the Sprite's persistent disk, so it only alerts on genuinely new targets.
 4. **Scores** survivors (bounty size, freshness, KYC, venue) and writes a digest in Bahasa Indonesia.
 5. **Summarizes + answers via a Sprites connector**: the digest summary and the dashboard Q&A ("Tanya agent-nya") are generated through the OpenRouter connector over the Sprites gateway. The API key never enters the Sprite — the gateway attaches the credential, this code sends no Authorization header. Without a connector it falls back to a local template and says so in the digest.
@@ -34,15 +34,15 @@ curl https://http--bountyradar--default--bima-125.sprites.app/box-archive   # di
 ```bash
 python3 bountyradar/agent.py          # live scan -> data/digest.md
 python3 bountyradar/agent.py --demo   # sample data, shows the alert path
-python3 tests/test_agent.py           # 6 tests
+python3 tests/test_agent.py           # 16 tests
 cd bountyradar && PORT=8080 python3 server.py
 ```
 
-Verified 2026-12-30: tests 6/6 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
+Verified 2026-12-30: tests 16/16 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
 
 ## Connector setup (on the Sprite)
 
-Two connectors, both deny-by-default, both discovered the same way:
+Three connectors live (OpenRouter, Box, Deepgram), all deny-by-default, all discovered the same way. Pinecone is code-ready and honestly reported as not-connected at `GET /pinecone` until the hunter connects it — no semantic-search claim before it is real:
 
 1. Fly dashboard → your organization → **Connectors** → **Add connection** → **OpenRouter**, allow this Sprite. Repeat with **Box** (free account, OAuth "Continue with Box").
 2. Inside the Sprite the agent discovers each gateway itself: `sprite-env connectors find openrouter` / `sprite-env connectors find box` → `gateway_base_url`. No env var, no key or token on disk.
@@ -59,4 +59,8 @@ Two connectors, both deny-by-default, both discovered the same way:
 - **Check a program** (`GET /check?q=aave`): verdict + stamp from the last scan snapshot — the agent only judges what it actually scanned.
 - **Match my constraints** (`GET /match?skills=free%20no-kyc`): free / no-kyc / fresh / big over the scan snapshot; rejected programs stay visible with reasons.
 - **Voice brief** (`GET /voice`): Deepgram TTS (aura-2-thalia-en, MP3) through a Sprites connector — connected and live. Audio is cached per scan so repeat clicks do not re-bill. Key never enters the Sprite.
-- Tests 8/8. Video demo: `demo-video.mp4`.
+- **Fee slider** (`GET /fee?fee=15`): what submitting to every pay-to-submit program would cost — fee is yours to pick, program count is from the last real scan (141 × $15 = $2,115 against a $0 budget).
+- **Wall of rejections**: every pay-to-submit name from the last scan, stamped on the dashboard. **Voice button** on the page plays the Deepgram brief. **Countdown** to the next automatic scan. Ugly-sweater maximalism: blinking lights, marquee, snow, clashing knit — deliberately tacky.
+- **Opportunity Intelligence cards** (`GET /watchlist`): per-program name, bounty, age, KYC, fee, scope (honestly unknown when the listing has none), why it fits, risk — with Save / Watch / Dismiss / Checklist in the dashboard. Every digest archive to Box now includes `watchlist-latest.md` evidence per opportunity.
+- **Two-way voice**: Deepgram TTS brief out (`GET /voice`) and Deepgram STT in (`POST /stt`, mic button in dashboard, rate-limited, 2MB cap) — speak a question, the agent answers from scan data.
+- Tests 16/16. Video demo on X (link above).
