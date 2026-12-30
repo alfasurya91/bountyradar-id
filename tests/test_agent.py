@@ -7,6 +7,8 @@ os.environ["BOUNTYRADAR_HISTORY"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_STATS"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_BOX_STATE"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
+os.environ["BOUNTYRADAR_PINECONE_STATE"] = tempfile.mktemp(suffix=".json")
+os.environ["BOUNTYRADAR_PINECONE_INDEXING"] = "0"
 import agent
 
 TODAY = date(2026, 12, 28)
@@ -158,6 +160,72 @@ def test_pinecone_honest_when_not_connected():
     if not agent.pinecone_gateway_url():
         d = agent.pinecone_status()
         assert d["connected"] is False and "not connected" in d["note"]
+
+def test_pinecone_index_and_search_mock():
+    os.environ.pop("BOUNTYRADAR_PINECONE_INDEXING", None)
+    store = {"indexes": {}, "vectors": {}}
+    def fake_api(method, path, payload=None):
+        if path == "/indexes" and method == "GET":
+            return 200, {"indexes": [{"name": n} for n in store["indexes"]]}
+        if path == "/indexes" and method == "POST":
+            store["indexes"][payload["name"]] = {"name": payload["name"],
+                "dimension": payload["dimension"], "metric": payload["metric"],
+                "status": {"ready": True, "state": "Ready"}}
+            return 201, store["indexes"][payload["name"]]
+        if path == f"/indexes/{agent.PINECONE_INDEX}" and method == "GET":
+            if agent.PINECONE_INDEX in store["indexes"]:
+                return 200, store["indexes"][agent.PINECONE_INDEX]
+            return 404, {"error": "not found"}
+        if path == "/embed":
+            return 200, {"model": payload["model"], "data": [
+                {"values": [float(len(i["text"]) % 7)] + [0.0] * (agent.PINECONE_DIM - 1)}
+                for i in payload["inputs"]]}
+        if path.endswith("/vectors/upsert"):
+            for v in payload["vectors"]:
+                store["vectors"][(payload["namespace"], v["id"])] = v
+            return 200, {"upsertedCount": len(payload["vectors"])}
+        if path.endswith("/vectors/delete"):
+            for vid in payload["ids"]:
+                store["vectors"].pop((payload["namespace"], vid), None)
+            return 200, {}
+        if path.endswith("/describe_index_stats"):
+            ns = {}
+            for (n, _), _v in store["vectors"].items():
+                ns[n] = {"vectorCount": ns.get(n, {"vectorCount": 0})["vectorCount"] + 1}
+            return 200, {"namespaces": ns, "dimension": agent.PINECONE_DIM,
+                         "totalVectorCount": len(store["vectors"]), "metric": "cosine"}
+        if path.endswith("/query"):
+            hits = [v for (n, _), v in store["vectors"].items() if n == payload["namespace"]]
+            return 200, {"matches": [{"id": v["id"], "score": 0.9, "metadata": v["metadata"]}
+                                     for v in hits[:payload["topK"]]],
+                         "namespace": payload["namespace"]}
+        return 404, {"error": path}
+    real_api, real_gw = agent._pinecone_api, agent.pinecone_gateway_url
+    agent._pinecone_api, agent.pinecone_gateway_url = fake_api, lambda: "http://pinecone.test"
+    try:
+        from datetime import datetime
+        now = datetime(2026, 12, 30, 12, 40, tzinfo=agent.WIB)
+        progs = [P(slug="alpha", name="Alpha Perp"),
+                 P(slug="fee9", name="Fee Trap", pay_to_submit=True)]
+        info = agent.pinecone_index_scan(progs, "# BountyRadar ID — 2026-12-30\n\n## Ringkasan\n141 pay-to-submit ditolak.\n",
+                                         now=now, today=TODAY)
+        assert info["ok"] and info["upserted"]["programs"] == 2, info
+        assert info["upserted"]["digests"] >= 1 and info["total_vectors"] >= 3
+        assert info["index_ready"] and info["dimension"] == 1024
+        d = agent.pinecone_search("free solidity bounty no kyc")
+        assert d["found"] and d["connected"] and d["results"], d
+        assert any(r["name"] == "Alpha Perp" for r in d["results"])
+        st = agent.pinecone_status()
+        assert st["connected"] and st["semantic_search"] and st["total_vectors"] >= 3, st
+        assert st["api_key_on_sprite"] is False
+        # second run same day: upsert again, no duplicate ids
+        before = len(store["vectors"])
+        agent.pinecone_index_scan(progs, "# BountyRadar ID — 2026-12-30\n\n## Ringkasan\n141 pay-to-submit ditolak.\n",
+                                  now=now, today=TODAY)
+        assert len(store["vectors"]) == before
+    finally:
+        agent._pinecone_api, agent.pinecone_gateway_url = real_api, real_gw
+        os.environ["BOUNTYRADAR_PINECONE_INDEXING"] = "0"
 
 def test_watchlist_cards_and_tiers():
     progs = [P(slug="fresh", name="Fresh"), P(slug="old", name="Old Free", launch="2021-05-22", max_bounty=2000000),

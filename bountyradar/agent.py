@@ -11,8 +11,13 @@ the Sprites gateway — the API key never enters the Sprite; the gateway
 attaches the credential). Every digest is also archived to Box through a
 second Sprites connector (Box OAuth, token off-Sprite): one file per day
 (digest-YYYY-MM-DD.md, new version each run) plus digest-latest.md in the
-"BountyRadar ID" folder, read back from Box and hash-verified. Without a connector it falls back to a local
-template so the agent still works offline, and says so honestly.
+"BountyRadar ID" folder, read back from Box and hash-verified. A fourth
+connector (Pinecone) holds semantic memory: every scanned program and the
+digest are embedded (multilingual-e5-large) into the `bountyradar` index
+through the gateway, so judges can search by meaning ("free solidity
+bounty, no KYC") in English or Indonesian. Without a connector it falls
+back to a local template so the agent still works offline, and says so
+honestly.
 """
 import hashlib, json, os, subprocess, sys, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone, timedelta
@@ -24,6 +29,13 @@ HISTORY = os.environ.get("BOUNTYRADAR_HISTORY", "data/history.json")
 STATS = os.environ.get("BOUNTYRADAR_STATS", "data/stats.json")
 BOX_STATE = os.environ.get("BOUNTYRADAR_BOX_STATE", "data/box.json")
 BOX_FOLDER = os.environ.get("BOUNTYRADAR_BOX_FOLDER", "BountyRadar ID")
+# Canonical like PROGRAMS below: automation cwd is repo root, server cwd is
+# bountyradar/ — a cwd-relative default would split writer and reader.
+PINECONE_STATE = os.environ.get("BOUNTYRADAR_PINECONE_STATE") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "pinecone.json")
+PINECONE_INDEX = os.environ.get("BOUNTYRADAR_PINECONE_INDEX", "bountyradar")
+PINECONE_MODEL = "multilingual-e5-large"  # 1024-dim, EN+ID semantic memory
+PINECONE_DIM = 1024
 # Canonical snapshot path: repo-root data/, regardless of cwd. The Sprite
 # automation runs from the repo root while the server runs from bountyradar/;
 # a cwd-relative default silently split writer and reader (stale snapshot).
@@ -243,7 +255,7 @@ def readiness():
     connectors = sum(1 for fn in (gateway_url, box_gateway_url, deepgram_gateway_url, pinecone_gateway_url) if fn())
     parts = {
         "scan_freshness": 25 if stats.get("checked") else 0,
-        "connectors_live": round(25 * connectors / 4),  # Pinecone not connected yet: honest deduction
+        "connectors_live": round(25 * connectors / 4),  # OpenRouter+Box+Deepgram+Pinecone
         "evidence_archived": 20 if box.get("ok") and box.get("readback_matches_digest") else 0,
         "watchlist_ranked": 15 if stats.get("watchlist") else 0,
         "run_history": min(15, round(1.5 * len(hist))),
@@ -549,10 +561,11 @@ def run(programs=None, today=None):
                                   "verdict": qualify(p, today=today)[1]} for p in programs], indent=1, ensure_ascii=False))
     save_seen(seen | {p["slug"] for p in targets})
     box = archive_to_box(text, now=now)
+    pine = pinecone_index_scan(programs, text, now=now, today=today)
     stats = {"ts": now_s, "checked": len(programs), "pay_to_submit": pay,
              "qualified": len(targets), "watchlist": len(watch), "new": len(new), "rejected": rejected,
              "connector": bool(summary), "connector_how": how,
-             "box_archive": box, "monitoring_changes": changes,
+             "box_archive": box, "pinecone_indexing": pine, "monitoring_changes": changes,
              "digest_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
     _write(STATS, json.dumps(stats, indent=1, ensure_ascii=False))
     hist = load_json(HISTORY, [])
@@ -593,16 +606,6 @@ DEMO = [
      "invite_only": False, "kyc": False, "url": "https://immunefi.com/bug-bounty/",
      "scope_hint": "ethereum solidity"},
 ]
-
-if __name__ == "__main__":
-    if "--demo" in sys.argv:
-        os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
-        r = run(programs=DEMO)
-    else:
-        r = run()
-    print(r["digest"])
-    print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']} connector={r['connector']}]", file=sys.stderr)
-
 
 # --- Interactive checks for judges -----------------------------------------
 
@@ -709,25 +712,238 @@ def fee_math(fee_usd, programs=None):
 def pinecone_gateway_url():
     return _discover_gateway("pinecone", "PINECONE_GATEWAY_URL")
 
+def _pinecone_api(method, path, payload=None):
+    """One Pinecone API call through the Sprites gateway. No Authorization
+    header: the gateway attaches the API key. Control plane and the index
+    data plane are both reached under the gateway base
+    (<gateway>/indexes, <gateway>/embed,
+    <gateway>/indexes/<name>/vectors/upsert, <gateway>/indexes/<name>/query).
+    Returns (status, parsed)."""
+    base = pinecone_gateway_url()
+    if not base:
+        return 0, {"error": "pinecone gateway tidak ditemukan"}
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method,
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "x-pinecone-api-version": "2025-04"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            raw, status = r.read(), r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except Exception as e:
+        return 0, {"error": str(e)[:300]}
+    try:
+        return status, json.loads(raw.decode(errors="replace") or "{}")
+    except Exception:
+        return status, {"raw": raw.decode(errors="replace")[:300]}
+
+def _pinecone_embed(texts, input_type="passage"):
+    """Embed texts via Pinecone inference through the gateway (batched).
+    Returns list of vectors, or raises with the gateway's own error."""
+    vectors = []
+    for i in range(0, len(texts), 32):
+        batch = texts[i:i + 32]
+        status, d = _pinecone_api("POST", "/embed",
+            {"model": PINECONE_MODEL,
+             "inputs": [{"text": t[:2000]} for t in batch],
+             "parameters": {"input_type": input_type, "truncate": "END"}})
+        if status != 200 or not isinstance(d, dict) or len(d.get("data") or []) != len(batch):
+            raise RuntimeError(f"embed Pinecone gagal: HTTP {status} {str(d)[:200]}")
+        vectors += [row["values"] for row in d["data"]]
+    return vectors
+
+def pinecone_ensure_index():
+    """Create the bountyradar index if missing, wait until Ready.
+    Returns describe dict. Serverless Starter, no card, deletion
+    protection off so the hunter stays in control."""
+    import time
+    status, d = _pinecone_api("GET", f"/indexes/{PINECONE_INDEX}")
+    if status == 404:
+        status, d = _pinecone_api("POST", "/indexes",
+            {"name": PINECONE_INDEX, "dimension": PINECONE_DIM, "metric": "cosine",
+             "spec": {"serverless": {"cloud": "aws", "region": "us-east-1"}},
+             "deletion_protection": "disabled"})
+        if status not in (200, 201):
+            raise RuntimeError(f"buat index Pinecone gagal: HTTP {status} {str(d)[:200]}")
+    elif status != 200:
+        raise RuntimeError(f"describe index Pinecone gagal: HTTP {status} {str(d)[:200]}")
+    for _ in range(60):
+        if (d.get("status") or {}).get("ready"):
+            return d
+        time.sleep(3)
+        status, d = _pinecone_api("GET", f"/indexes/{PINECONE_INDEX}")
+        if status != 200:
+            raise RuntimeError(f"describe index Pinecone gagal: HTTP {status} {str(d)[:200]}")
+    raise RuntimeError("index Pinecone belum Ready sesudah 180 detik")
+
+def _program_text(p, today=None):
+    """The searchable meaning of one program: listing facts + verdict in
+    plain words, EN+ID, so semantic search finds it by intent."""
+    ok, why = qualify(p, today=today)
+    fee = ("pay-to-submit, charges a fee to submit, harus bayar untuk submit"
+           if p.get("pay_to_submit") else "free to submit, $0 fee, gratis submit")
+    return (f"{p.get('name','')} ({p.get('venue','')}) bug bounty program. "
+            f"Max bounty ${p.get('max_bounty') or 0:,}. Launch {p.get('launch') or 'unknown'}. "
+            f"{fee}. KYC {'required for payout' if p.get('kyc') else 'not required, tanpa KYC'}. "
+            f"{'Paused.' if p.get('paused') else 'Active.'} "
+            f"Verdict: {why}. Scope hint: {(p.get('scope_hint') or 'unknown').strip()}. "
+            f"Official listing: {p.get('url','')}")
+
+def _digest_chunks(digest_text, now):
+    """Digest split into searchable chunks (one per section/line group)."""
+    chunks, buf = [], []
+    for line in digest_text.splitlines():
+        if line.startswith("## ") and buf:
+            chunks.append("\n".join(buf)); buf = [line]
+        elif line.strip():
+            buf.append(line)
+    if buf: chunks.append("\n".join(buf))
+    day = now.strftime("%Y-%m-%d")
+    return [(f"digest-{day}-{i}", f"BountyRadar digest {day}: {c[:1500]}")
+            for i, c in enumerate(chunks) if len(c.strip()) > 30]
+
+def pinecone_index_scan(programs, digest_text, now=None, today=None):
+    """Index every scanned program + the digest into Pinecone semantic
+    memory through the gateway. Never raises: returns a status dict
+    stored in data/pinecone.json and shown on dashboard//evidence.
+    Failure is reported honestly and never fails the scan."""
+    now = now or datetime.now(WIB)
+    info = {"ok": False, "index": PINECONE_INDEX, "model": PINECONE_MODEL,
+            "indexed_at": now.strftime("%Y-%m-%d %H:%M WIB"),
+            "via": "Sprites connector Pinecone (API key tidak masuk Sprite)"}
+    if os.environ.get("BOUNTYRADAR_PINECONE_INDEXING") == "0":
+        info["error"] = "indexing Pinecone dimatikan (BOUNTYRADAR_PINECONE_INDEXING=0)"
+        return info
+    if not pinecone_gateway_url():
+        info["error"] = "Pinecone connector belum connected"
+        _write(PINECONE_STATE, json.dumps(info, indent=1, ensure_ascii=False))
+        return info
+    try:
+        desc = pinecone_ensure_index()
+        prog_items = [(f"program-{p.get('slug') or p.get('name','')}", _program_text(p, today=today), p)
+                      for p in programs]
+        dig_items = _digest_chunks(digest_text, now)
+        counts = {}
+        if prog_items:
+            vecs = _pinecone_embed([t for _, t, _ in prog_items], "passage")
+            vectors = [{"id": vid, "values": v,
+                        "metadata": {"kind": "program", "name": str(p.get("name", "")),
+                                     "venue": str(p.get("venue", "")),
+                                     "max_bounty": int(p.get("max_bounty") or 0),
+                                     "pay_to_submit": bool(p.get("pay_to_submit")),
+                                     "kyc": bool(p.get("kyc")),
+                                     "verdict": qualify(p, today=today)[1],
+                                     "url": str(p.get("url", "")), "text": t[:500]}}
+                       for (vid, t, p), v in zip(prog_items, vecs)]
+            upserted = 0
+            for i in range(0, len(vectors), 100):
+                status, d = _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/vectors/upsert",
+                    {"vectors": vectors[i:i + 100], "namespace": "programs"})
+                if status != 200:
+                    raise RuntimeError(f"upsert programs gagal: HTTP {status} {str(d)[:200]}")
+                upserted += int(d.get("upsertedCount") or 0)
+            counts["programs"] = upserted
+        if dig_items:
+            vecs = _pinecone_embed([t for _, t in dig_items], "passage")
+            vectors = [{"id": vid, "values": v,
+                        "metadata": {"kind": "digest", "name": vid, "text": t[:800]}}
+                       for (vid, t), v in zip(dig_items, vecs)]
+            status, d = _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/vectors/upsert",
+                {"vectors": vectors, "namespace": "digests"})
+            if status != 200:
+                raise RuntimeError(f"upsert digests gagal: HTTP {status} {str(d)[:200]}")
+            counts["digests"] = int(d.get("upsertedCount") or 0)
+        # Drop the one-off smoke-test probe vector if it is still around.
+        _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/vectors/delete",
+                      {"ids": ["probe-1"], "namespace": "probe"})
+        status, stats = _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/describe_index_stats", {})
+        info.update({"ok": True, "dimension": desc.get("dimension", PINECONE_DIM),
+                     "metric": desc.get("metric", "cosine"),
+                     "index_ready": bool((desc.get("status") or {}).get("ready")),
+                     "upserted": counts,
+                     "total_vectors": stats.get("totalVectorCount") if status == 200 else None,
+                     "namespaces": {k: v.get("vectorCount") for k, v in
+                                    (stats.get("namespaces") or {}).items()} if status == 200 else {}})
+        info.pop("error", None)
+    except Exception as e:
+        info["error"] = str(e)[:300]
+    _write(PINECONE_STATE, json.dumps(info, indent=1, ensure_ascii=False))
+    return info
+
+def pinecone_search(query, top_k=5):
+    """Semantic search over indexed programs + digests, by meaning, EN/ID.
+    Honest when the connector/index is not there — never faked."""
+    q = (query or "").strip()
+    if not q:
+        return {"found": False, "answer": "Type what you are looking for, e.g. 'free solidity bounty, no KYC'."}
+    if not pinecone_gateway_url():
+        return {"found": False, "connected": False,
+                "answer": "Pinecone connector not connected yet — semantic memory is off, nothing faked."}
+    try:
+        vec = _pinecone_embed([q[:500]], "query")[0]
+        results = []
+        for ns in ("programs", "digests"):
+            status, d = _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/query",
+                {"vector": vec, "topK": max(1, min(int(top_k), 10)),
+                 "includeMetadata": True, "namespace": ns})
+            if status != 200:
+                raise RuntimeError(f"query {ns} gagal: HTTP {status} {str(d)[:200]}")
+            for m in d.get("matches") or []:
+                md = m.get("metadata") or {}
+                results.append({"score": round(float(m.get("score") or 0), 4),
+                                "namespace": ns, "kind": md.get("kind", ns),
+                                "name": md.get("name", m.get("id", "")),
+                                "venue": md.get("venue", ""), "max_bounty": md.get("max_bounty"),
+                                "pay_to_submit": md.get("pay_to_submit"), "kyc": md.get("kyc"),
+                                "verdict": md.get("verdict", ""), "url": md.get("url", ""),
+                                "text": md.get("text", "")})
+        results.sort(key=lambda r: -r["score"])
+        return {"found": bool(results), "connected": True, "query": q,
+                "index": PINECONE_INDEX, "model": PINECONE_MODEL,
+                "via": "Sprites connector Pinecone (embed + vector query via gateway, key off-Sprite)",
+                "results": results[:max(1, min(int(top_k), 10))]}
+    except Exception as e:
+        return {"found": False, "connected": True, "error": str(e)[:300],
+                "answer": "Semantic search failed honestly — see error, nothing faked."}
+
 def pinecone_status():
-    """Pinecone partner connector status, honest until connected.
-    When connected, proves the gateway with a control-plane index list;
-    semantic search over digests activates only once an index exists —
-    never claimed before it is real."""
+    """Pinecone partner connector status, proven live through the gateway:
+    index list + describe + vector stats. Semantic search is claimed only
+    when the bountyradar index exists, is Ready, and holds vectors."""
     base = pinecone_gateway_url()
     if not base:
         return {"connected": False, "provider": "pinecone",
-                "note": "Pinecone connector not connected yet — connect it in the Fly dashboard to enable semantic memory over digests."}
-    req = urllib.request.Request(base + "/indexes", headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            d = json.loads(r.read().decode(errors="replace"))
-        indexes = [i.get("name") for i in d.get("indexes", [])] if isinstance(d, dict) else []
-        return {"connected": True, "provider": "pinecone", "indexes": indexes,
-                "note": "gateway live; semantic digest memory activates once the bountyradar index is created"}
-    except Exception as e:
-        return {"connected": True, "provider": "pinecone", "error": str(e)[:200],
+                "note": "Pinecone connector not connected yet — connect it in the Fly dashboard to enable semantic memory over programs and digests."}
+    status, d = _pinecone_api("GET", "/indexes")
+    if status != 200:
+        return {"connected": True, "provider": "pinecone", "error": str(d)[:200],
                 "note": "connector present but index list failed — reported honestly, not faked"}
+    indexes = [i.get("name") for i in d.get("indexes", [])] if isinstance(d, dict) else []
+    out = {"connected": True, "provider": "pinecone", "indexes": indexes,
+           "index": PINECONE_INDEX, "model": PINECONE_MODEL,
+           "api_key_on_sprite": False,
+           "last_indexing": load_json(PINECONE_STATE, {})}
+    if PINECONE_INDEX in indexes:
+        s2, desc = _pinecone_api("GET", f"/indexes/{PINECONE_INDEX}")
+        if s2 == 200:
+            out["index_ready"] = bool((desc.get("status") or {}).get("ready"))
+            out["dimension"] = desc.get("dimension")
+            out["metric"] = desc.get("metric")
+        s3, stats = _pinecone_api("POST", f"/indexes/{PINECONE_INDEX}/describe_index_stats", {})
+        if s3 == 200:
+            out["total_vectors"] = stats.get("totalVectorCount")
+            out["namespaces"] = {k: v.get("vectorCount") for k, v in
+                                 (stats.get("namespaces") or {}).items()}
+        out["semantic_search"] = bool(out.get("index_ready") and out.get("total_vectors"))
+        out["note"] = ("semantic memory live: programs + digests embedded via gateway; "
+                       "try /semantic?q=free%20solidity%20bounty%20no%20kyc"
+                       if out["semantic_search"] else
+                       "index exists; semantic search activates once vectors are indexed")
+    else:
+        out["semantic_search"] = False
+        out["note"] = "gateway live; bountyradar index is created on the next scan"
+    return out
 
 
 def transcribe(audio_bytes, content_type="audio/webm"):
@@ -749,3 +965,16 @@ def transcribe(audio_bytes, content_type="audio/webm"):
         return (alt.get("transcript") or "").strip(), {"connected": True, "confidence": alt.get("confidence")}
     except Exception as e:
         return None, {"connected": True, "error": str(e)[:200]}
+
+if __name__ == "__main__":
+    # At the END of the file on purpose: run() uses defs below the old
+    # mid-file position (watchlist, Pinecone indexing) — as a script those
+    # must already be loaded or the automation hits NameError.
+    if "--demo" in sys.argv:
+        os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
+        os.environ["BOUNTYRADAR_PINECONE_INDEXING"] = "0"
+        r = run(programs=DEMO)
+    else:
+        r = run()
+    print(r["digest"])
+    print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']} connector={r['connector']}]", file=sys.stderr)

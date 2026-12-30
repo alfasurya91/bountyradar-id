@@ -2,7 +2,7 @@
 
 **Don't pay to hunt. Find the right target. Hunt smarter.** A personal agent on a Fly.io Sprite for one Indonesian hunter with no capital.
 
-Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent, check a program, drag the fee slider, play the voice brief. Verify it yourself: `curl …/evidence`, `curl …/box-archive`, `curl '…/fee?fee=15'`, `curl …/healthz`. Demo thread on X: https://x.com/deviivanaswqb/status/2138133227097542805 (cover) + https://x.com/deviivanaswqb/status/2138136072437588223 (video).
+Live demo: https://http--bountyradar--default--bima-125.sprites.app/ — ask the agent, check a program, search its Pinecone semantic memory, drag the fee slider, play the voice brief. Verify it yourself: `curl …/evidence`, `curl …/box-archive`, `curl '…/semantic?q=free%20solidity%20bounty%20no%20kyc'`, `curl '…/fee?fee=15'`, `curl …/healthz`. Demo thread on X: https://x.com/deviivanaswqb/status/2138133227097542805 (cover) + https://x.com/deviivanaswqb/status/2138136072437588223 (video).
 
 Built for Fly.io Hack-mas 2026 (Dec 26, 2026 – Jan 1, 2027). Runs on a Sprite, uses a Sprites connector.
 
@@ -34,18 +34,18 @@ curl https://http--bountyradar--default--bima-125.sprites.app/box-archive   # di
 ```bash
 python3 bountyradar/agent.py          # live scan -> data/digest.md
 python3 bountyradar/agent.py --demo   # sample data, shows the alert path
-python3 tests/test_agent.py           # 16 tests
+python3 tests/test_agent.py           # 17 tests
 cd bountyradar && PORT=8080 python3 server.py
 ```
 
-Verified 2026-12-30: tests 16/16 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
+Verified 2026-12-30: tests 17/17 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
 
 ## Connector setup (on the Sprite)
 
-Three connectors live (OpenRouter, Box, Deepgram), all deny-by-default, all discovered the same way. Pinecone is code-ready and honestly reported as not-connected at `GET /pinecone` until the hunter connects it — no semantic-search claim before it is real:
+Four connectors live (OpenRouter, Box, Deepgram, Pinecone), all deny-by-default, all discovered the same way. Pinecone semantic memory is connected and live at `GET /pinecone` / `GET /semantic?q=…`:
 
-1. Fly dashboard → your organization → **Connectors** → **Add connection** → **OpenRouter**, allow this Sprite. Repeat with **Box** (free account, OAuth "Continue with Box").
-2. Inside the Sprite the agent discovers each gateway itself: `sprite-env connectors find openrouter` / `sprite-env connectors find box` → `gateway_base_url`. No env var, no key or token on disk.
+1. Fly dashboard → your organization → **Connectors** → **Add connection** → **OpenRouter**, allow this Sprite. Repeat with **Box** (free account, OAuth "Continue with Box"), **Deepgram** (free API key pasted into the Fly form), and **Pinecone** (free Starter API key pasted into the Fly form, name prefix `bountyradar`).
+2. Inside the Sprite the agent discovers each gateway itself: `sprite-env connectors find openrouter` / `box` / `deepgram` / `pinecone` → `gateway_base_url`. No env var, no key or token on disk.
 3. OpenRouter calls go to `<gateway>/v1/chat/completions`; Box calls go to `<gateway>/2.0/folders/0/items`, `<gateway>/upload/files/content` (multipart, attributes before file), `<gateway>/2.0/files/FILE_ID/content` for read-back — all with no Authorization header, the gateway attaches the credential.
 
 ## Honest limits
@@ -63,4 +63,5 @@ Three connectors live (OpenRouter, Box, Deepgram), all deny-by-default, all disc
 - **Wall of rejections**: every pay-to-submit name from the last scan, stamped on the dashboard. **Voice button** on the page plays the Deepgram brief. **Countdown** to the next automatic scan. Ugly-sweater maximalism: blinking lights, marquee, snow, clashing knit — deliberately tacky.
 - **Opportunity Intelligence cards** (`GET /watchlist`): per-program name, bounty, age, KYC, fee, scope (honestly unknown when the listing has none), why it fits, risk — with Save / Watch / Dismiss / Checklist in the dashboard. Every digest archive to Box now includes `watchlist-latest.md` evidence per opportunity.
 - **Two-way voice**: Deepgram TTS brief out (`GET /voice`) and Deepgram STT in (`POST /stt`, mic button in dashboard, rate-limited, 2MB cap) — speak a question, the agent answers from scan data.
-- Tests 16/16. Video demo on X (link above).
+- **Pinecone semantic memory** (`GET /semantic?q=…`, status at `GET /pinecone`): every scan embeds all 149 programs + the digest with multilingual-e5-large (1024-dim) into the Pinecone `bountyradar` serverless index through the Sprites gateway — namespaces `programs` and `digests`, upserted every 3 hours, no duplicates. Search by meaning in English or Indonesian ("free solidity bounty, no KYC" / "program gratis tanpa bayar untuk submit"); results carry score, verdict, and official URL. API key never enters the Sprite.
+- Tests 17/17. Video demo on X (link above).

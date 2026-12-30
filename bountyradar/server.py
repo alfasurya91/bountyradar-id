@@ -6,6 +6,8 @@ GET /run      rescan (cached: max 1 real scan per 10 minutes, protects credits)
 GET /ask?q=   Q&A over scan data via Sprites connector (rate-limited)
 GET /evidence machine-checkable proof: connectors (OpenRouter+Box), last run, digest hash, no keys on Sprite
 GET /box-archive live read-back of digest-latest.md straight from Box via connector
+GET /semantic?q= semantic search over programs+digests via Pinecone connector (rate-limited)
+GET /pinecone Pinecone index status (ready, vectors, namespaces)
 GET /healthz  ok
 """
 import html, json, os, threading, time
@@ -54,7 +56,7 @@ table{width:100%;border-collapse:collapse;font-size:.9rem;background:#00000055}t
 .ask button,.btn{padding:.6rem 1rem;border-radius:8px;border:2px dashed #fff8e1;background:#b91c1c;color:#fff;font-weight:bold;cursor:pointer;text-decoration:none;display:inline-block}
 .ask button:hover,.btn:hover{background:#15803d}
 .chip{padding:.3rem .6rem!important;font-size:.85rem;background:#14532d!important;margin:.15rem}
-#ans,#cans,#mans{margin-top:.8rem;white-space:pre-wrap}
+#ans,#cans,#mans,#sans{margin-top:.8rem;white-space:pre-wrap}
 .bigstamp{display:inline-block;border:4px solid #fca5a5;color:#fecaca;background:#7f1d1d;font-family:monospace;font-weight:bold;
  padding:.3rem .7rem;border-radius:6px;transform:rotate(-4deg);animation:stampin .5s ease-out;font-size:1.05rem}
 .wall{display:flex;flex-wrap:wrap;gap:.35rem}
@@ -134,7 +136,7 @@ read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') el
 <meta name=viewport content="width=device-width,initial-scale=1">
 <meta name=description content="Don't pay to hunt. 149 programs scanned, 141 pay-to-submit rejected, 7 free ranked with hunting plans.">
 <meta property="og:title" content="BountyRadar ID — Don't pay to hunt">
-<meta property="og:description" content="149 scanned · 141 pay-to-submit rejected · 7 free Best Opportunities · Box hash-verified · two-way Deepgram voice">
+<meta property="og:description" content="149 scanned · 141 pay-to-submit rejected · 7 free Best Opportunities · Box hash-verified · two-way Deepgram voice · Pinecone semantic memory">
 <meta property="og:type" content="website"><title>BountyRadar ID — Don't pay to hunt</title><style>{CSS}</style>
 <div class=marquee><div>🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄&nbsp;</div></div>
 <div class=knit><div class=lights>🔴🟡🟢🔵🟣🔴🟡🟢🔵🟣🔴</div>
@@ -159,6 +161,16 @@ Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan B
 <p><small>Type a name from the last scan — the agent shows its verdict and why. It only judges what it actually scanned.</small></p>
 <input id=cq placeholder="e.g. a program name..."> <button onclick=check()>Check</button>
 <div id=cans></div></div>
+<div class=ask><h2>🌲 Semantic memory (Pinecone)</h2>
+<p><small>Search every scanned program + digest <b>by meaning</b>, English or Indonesian —
+embedded with multilingual-e5-large into the Pinecone <b>bountyradar</b> index through a Sprites
+connector. The API key never enters the Sprite. Try: "free solidity bounty, no KYC" or
+"program gratis tanpa bayar untuk submit".</small></p>
+<div><button class=chip onclick="semchip(this)">free solidity bounty, no KYC</button>
+<button class=chip onclick="semchip(this)">program gratis tanpa bayar untuk submit</button>
+<button class=chip onclick="semchip(this)">biggest bounty that charges a fee</button></div>
+<input id=sq placeholder="Search by meaning..."> <button onclick=semantic()>Search</button>
+<div id=sans></div></div>
 <div class=ask><h2>🎯 Match my constraints</h2>
 <p><small>Try <b>free</b>, <b>no-kyc</b>, <b>fresh</b>, <b>big</b> — or a program name. Rejected ones stay visible with the reason: that is the point.</small></p>
 <input id=mq placeholder="free no-kyc" value="free no-kyc"> <button onclick=match()>Match</button>
@@ -248,7 +260,7 @@ const rows=d.programs.filter(p=>(!q||p.name.toLowerCase().includes(q))&&(!f||p.v
 a.innerHTML=rows.length?rows.map(p=>'<div>'+p.name+' — $'+Number(p.max_bounty).toLocaleString()+' · '+p.verdict+'</div>').join('')
 :'No program matches in the last scan.';}}catch(e){{a.textContent='Gagal: '+e;}}}}
 if(new URLSearchParams(location.search).get('tour')){{
-const steps=['149 scanned, 141 pay-to-submit rejected — the hero numbers','Best Opportunities: 7 free programs, scored, with hunting plans','Ask the agent by text or voice (Deepgram STT in, TTS out)','Fee slider: $2,115 vs a $0 budget','Box archive read-back, hash-verified — curl /evidence yourself'];
+const steps=['149 scanned, 141 pay-to-submit rejected — the hero numbers','Best Opportunities: 7 free programs, scored, with hunting plans','Ask the agent by text or voice (Deepgram STT in, TTS out)','Semantic memory: search programs by meaning via Pinecone','Fee slider: $2,115 vs a $0 budget','Box archive read-back, hash-verified — curl /evidence yourself'];
 let i=0;const box=document.createElement('div');
 box.style.cssText='position:fixed;bottom:1rem;left:1rem;right:1rem;background:#7f1d1d;border:3px dashed #fde68a;border-radius:14px;padding:1rem;z-index:99';
 document.body.appendChild(box);
@@ -257,6 +269,15 @@ const show=()=>{{box.innerHTML='<b>Judge tour '+(i+1)+'/'+steps.length+'</b><br>
 window.tourNext=()=>{{i++;if(i>=steps.length){{box.remove();}}else show();}};
 window.tourEnd=()=>box.remove();show();}}
 function chip(b){{document.getElementById('q').value=b.textContent;ask();}}
+function semchip(b){{document.getElementById('sq').value=b.textContent;semantic();}}
+async function semantic(){{const q=document.getElementById('sq').value.trim();if(!q)return;
+const a=document.getElementById('sans');a.textContent='Searching Pinecone memory...';
+try{{const r=await fetch('/semantic?q='+encodeURIComponent(q));const d=await r.json();
+a.textContent=d.found?d.results.map(x=>'['+x.score+'] '+x.name+(x.venue?' ('+x.venue+')':'')
++(x.max_bounty?' max $'+Number(x.max_bounty).toLocaleString():'')
++(x.verdict?' — '+x.verdict:'')+'\n'+(x.text||'')).join('\n\n')
++'\n\n— via '+d.via:(d.answer||d.error||'No results.');}}catch(e){{a.textContent='Gagal: '+e;}}}}
+document.getElementById('sq').addEventListener('keydown',e=>{{if(e.key==='Enter')semantic();}});
 async function feecalc(){{const f=document.getElementById('fee').value;
 document.getElementById('feeval').textContent='$'+f;
 try{{const r=await fetch('/fee?fee='+f);const d=await r.json();
@@ -294,7 +315,7 @@ def evidence():
         "last_run": stats,
         "runs_recorded": len(load_json(HISTORY, [])),
         "scan_schedule": "every 3 hours (Sprite automation) + cached manual /run",
-        "verify": ["curl /healthz", "curl /evidence", "curl /box-archive", "curl '/check?q=<program>'", "curl '/match?skills=free%20no-kyc'", "curl '/fee?fee=15'", "curl /voice", "curl /pinecone", "open / and ask the agent a question in English or Indonesian"],
+        "verify": ["curl /healthz", "curl /evidence", "curl /box-archive", "curl '/check?q=<program>'", "curl '/match?skills=free%20no-kyc'", "curl '/fee?fee=15'", "curl /voice", "curl /pinecone", "curl '/semantic?q=free%20solidity%20bounty%20no%20kyc'", "open / and ask the agent a question in English or Indonesian"],
     }
 
 class H(BaseHTTPRequestHandler):
@@ -350,6 +371,21 @@ class H(BaseHTTPRequestHandler):
             self._send(json.dumps(agent.fee_math(q), ensure_ascii=False), ctype="application/json")
         elif u.path == "/pinecone":
             self._send(json.dumps(agent.pinecone_status(), ensure_ascii=False), ctype="application/json")
+        elif u.path == "/semantic":
+            q = (parse_qs(u.query).get("q") or [""])[0].strip()
+            now = time.time()
+            with _lock:
+                _ask_hits[:] = [t for t in _ask_hits if now - t < 3600]
+                limited = len(_ask_hits) >= ASK_PER_HOUR
+                if not limited and q: _ask_hits.append(now)
+            if not q:
+                self._send(json.dumps({"found": False, "answer": "Type a search first."}), 400, "application/json")
+            elif limited:
+                self._send(json.dumps({"found": False, "answer": "Rate limit reached — protects connector credits."}), 429, "application/json")
+            else:
+                d = agent.pinecone_search(q)
+                self._send(json.dumps(d, ensure_ascii=False),
+                           200 if d.get("connected") else 503, "application/json")
         elif u.path == "/voice":
             audio, info = agent.voice_brief()
             if audio:
