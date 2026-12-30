@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """BountyRadar ID — personal agent for an Indonesian bug-bounty hunter.
 
-Runs on a Fly.io Sprite. Scans public bounty listings (Immunefi, Sherlock),
-hard-filters pay-to-submit / deposit / invite-only / paused programs, diffs
-against what it has already seen, scores what is left for the hunter's two
-lanes (Solidity/EVM, Go/Rust node), and writes a daily digest in Bahasa
-Indonesia. The digest summary is written through a Sprites connector
-(OpenRouter managed connector via the Sprites gateway — the API key never
-enters the Sprite); without a connector it falls back to a local template
-so the agent still works offline.
+Runs on a Fly.io Sprite. Scans public bounty listings (Immunefi, Sherlock)
+every 3 hours (Sprite automation), hard-filters pay-to-submit / deposit /
+invite-only / paused programs, diffs against what it has already seen,
+scores what is left for the hunter's two lanes (Solidity/EVM, Go/Rust
+node), and writes a digest in Bahasa Indonesia. The digest summary and the
+dashboard Q&A are generated through a Sprites connector (OpenRouter via
+the Sprites gateway — the API key never enters the Sprite; the gateway
+attaches the credential). Without a connector it falls back to a local
+template so the agent still works offline, and says so honestly.
 """
-import json, os, re, sys, urllib.request, urllib.error
+import hashlib, json, os, subprocess, sys, urllib.request, urllib.error
 from datetime import datetime, timezone, timedelta
 
 WIB = timezone(timedelta(hours=7))
 STATE = os.environ.get("BOUNTYRADAR_STATE", "data/seen.json")
 DIGEST = os.environ.get("BOUNTYRADAR_DIGEST", "data/digest.md")
+HISTORY = os.environ.get("BOUNTYRADAR_HISTORY", "data/history.json")
+STATS = os.environ.get("BOUNTYRADAR_STATS", "data/stats.json")
 LANES = ("solidity", "evm", "ethereum", "smart contract", "go ", "golang", "rust", "node", "client")
 OUT_LANES = ("solana", "move", "cairo", "clarity", "sui", "near")
 
@@ -25,7 +28,7 @@ def fetch_json(url, timeout=30):
         return json.loads(r.read().decode(errors="replace"))
 
 def fetch_text(url, timeout=30):
-    import http.client, subprocess
+    import http.client
     try:
         out = subprocess.run(["curl", "-s", "-A", "Mozilla/5.0", "--max-time", str(timeout), url],
                              capture_output=True, timeout=timeout + 10)
@@ -123,28 +126,56 @@ def score(p, today=None):
     if p["venue"] == "Sherlock": s += 10
     return round(s, 1)
 
-def connector_summary(candidates):
-    """Summarize via the Sprites connector gateway (key stays off-Sprite).
-    Set CONNECTOR_GATEWAY_URL to the connector's gateway_base_url
-    (e.g. http://sprite.internal/v1/gateway/openrouter/<connection_id>).
-    No Authorization header: the gateway adds the credential."""
+_GATEWAY = None
+def gateway_url():
+    """Sprites connector gateway base URL. Env wins; otherwise discover via
+    sprite-env inside the Sprite. The API key never enters the Sprite."""
+    global _GATEWAY
+    if _GATEWAY is not None:
+        return _GATEWAY
     base = os.environ.get("CONNECTOR_GATEWAY_URL", "").rstrip("/")
-    if not base or not candidates:
-        return None
-    prompt = ("Kamu asisten bug bounty hunter Indonesia. Ringkas kandidat bounty baru ini "
-              "dalam Bahasa Indonesia, maksimal 5 baris, sebut max bounty dan kenapa layak/tidak. "
-              "Jangan janjikan uang.\n" + json.dumps(candidates, ensure_ascii=False))
+    if not base:
+        try:
+            out = subprocess.run(["sprite-env", "connectors", "find", "openrouter"],
+                                 capture_output=True, timeout=15)
+            d = json.loads(out.stdout.decode(errors="replace"))
+            base = (d.get("connector") or {}).get("gateway_base_url", "").rstrip("/")
+        except Exception:
+            base = ""
+    _GATEWAY = base
+    return base
+
+def connector_chat(prompt, max_tokens=400):
+    """One chat completion through the Sprites connector gateway.
+    No Authorization header: the gateway attaches the credential.
+    Returns (text, model) or (None, error)."""
+    base = gateway_url()
+    if not base:
+        return None, "gateway tidak ditemukan"
+    url = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
     body = json.dumps({"model": os.environ.get("CONNECTOR_MODEL", "openai/gpt-4o-mini"),
-                       "max_tokens": 400,
+                       "max_tokens": max_tokens,
                        "messages": [{"role": "user", "content": prompt}]}).encode()
-    req = urllib.request.Request(base + "/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             d = json.loads(r.read().decode(errors="replace"))
-        return d["choices"][0]["message"]["content"].strip()
+        return d["choices"][0]["message"]["content"].strip(), d.get("model", "?")
     except Exception as e:
-        return f"(connector gagal: {e})"
+        return None, str(e)
+
+def connector_summary(checked, rejected, new):
+    """Digest summary via connector — runs even when nothing qualifies, so
+    the connector's work is visible in every digest. Honest fallback."""
+    prompt = ("Kamu asisten bug bounty hunter Indonesia tanpa modal. Tulis ringkasan scan bounty "
+              "hari ini dalam Bahasa Indonesia, maksimal 4 baris, jujur, jangan janjikan uang. "
+              f"Data: dicek {checked} program; ditolak: {json.dumps(rejected, ensure_ascii=False)}; "
+              f"target baru lolos filter: {json.dumps(new[:5], ensure_ascii=False)}. "
+              "Tekankan berapa yang pay-to-submit (harus bayar untuk submit) dan apa artinya buat hunter tanpa modal.")
+    text, model = connector_chat(prompt)
+    if text:
+        return text, f"via Sprites connector OpenRouter ({model}), kunci API tidak masuk Sprite"
+    return None, f"connector tidak tersedia ({model}), ringkasan template lokal"
 
 def load_seen(path=STATE):
     try:
@@ -152,9 +183,18 @@ def load_seen(path=STATE):
     except Exception:
         return set()
 
-def save_seen(seen, path=STATE):
+def _write(path, text):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w") as f: json.dump(sorted(seen), f, indent=1)
+    with open(path, "w") as f: f.write(text)
+
+def save_seen(seen, path=STATE):
+    _write(path, json.dumps(sorted(seen), indent=1))
+
+def load_json(path, default):
+    try:
+        with open(path) as f: return json.load(f)
+    except Exception:
+        return default
 
 def run(programs=None, today=None):
     if programs is None:
@@ -173,13 +213,16 @@ def run(programs=None, today=None):
         fresh.append(p)
     fresh.sort(key=lambda x: -x["score"])
     new = [p for p in fresh if p["is_new"]]
-    now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
-    lines = [f"# BountyRadar ID — {now}", "",
+    now = datetime.now(WIB)
+    now_s = now.strftime("%Y-%m-%d %H:%M WIB")
+    pay = rejected.get("pay-to-submit", 0)
+    lines = [f"# BountyRadar ID — {now_s}", "",
              f"Dicek {len(programs)} program, lolos filter {len(fresh)}, BARU {len(new)}.",
              f"Ditolak: " + (", ".join(f"{k} x{v}" for k, v in sorted(rejected.items())) or "-"), ""]
-    summary = connector_summary(new[:5])
-    if summary:
-        lines += ["## Ringkasan agent (via Sprites connector)", summary, ""]
+    summary, how = connector_summary(len(programs), rejected, new)
+    lines += [f"## Ringkasan agent ({how})",
+              summary or (f"{pay} dari {len(programs)} program pay-to-submit — ditolak semua. "
+                          f"{'Ada ' + str(len(new)) + ' target baru.' if new else 'Tidak ada target baru; diam lebih baik daripada laporan kosong.'}"), ""]
     if new:
         lines.append("## Target baru")
         for p in new:
@@ -189,10 +232,38 @@ def run(programs=None, today=None):
         lines.append("Tidak ada target baru yang lolos filter. Diam lebih baik daripada laporan kosong.")
     lines += ["", "_Entry/bounty bukan uang. Verifikasi scope dan fee di halaman resmi sebelum kerja._"]
     text = "\n".join(lines) + "\n"
-    os.makedirs(os.path.dirname(DIGEST) or ".", exist_ok=True)
-    with open(DIGEST, "w") as f: f.write(text)
+    _write(DIGEST, text)
     save_seen(seen | {p["slug"] for p in fresh})
-    return {"checked": len(programs), "qualified": len(fresh), "new": len(new), "digest": text}
+    stats = {"ts": now_s, "checked": len(programs), "pay_to_submit": pay,
+             "qualified": len(fresh), "new": len(new), "rejected": rejected,
+             "connector": bool(summary), "connector_how": how,
+             "digest_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
+    _write(STATS, json.dumps(stats, indent=1, ensure_ascii=False))
+    hist = load_json(HISTORY, [])
+    hist.append(stats)
+    _write(HISTORY, json.dumps(hist[-50:], indent=1, ensure_ascii=False))
+    return dict(stats, digest=text)
+
+def ask(question):
+    """Q&A over the agent's own scan data, answered via the connector."""
+    stats = load_json(STATS, {})
+    hist = load_json(HISTORY, [])[-8:]
+    try:
+        with open(DIGEST) as f: digest = f.read()[:3000]
+    except Exception:
+        digest = "(belum ada digest)"
+    prompt = ("Kamu BountyRadar ID, agent bug bounty hunter Indonesia. Jawab pertanyaan juri/pengunjung "
+              "dalam Bahasa Indonesia singkat (maksimal 5 baris), hanya dari data scan berikut, jujur, "
+              "jangan janjikan uang, jangan mengarang program yang tidak ada di data.\n"
+              f"Statistik terakhir: {json.dumps(stats, ensure_ascii=False)}\n"
+              f"Riwayat run: {json.dumps(hist, ensure_ascii=False)}\nDigest:\n{digest}\n\nPertanyaan: {question[:500]}")
+    text, model = connector_chat(prompt, max_tokens=350)
+    if text:
+        return {"answer": text, "via": f"Sprites connector OpenRouter ({model})"}
+    return {"answer": (f"Connector lagi tidak tersedia, ini data mentahnya: dicek {stats.get('checked','?')} program, "
+                       f"{stats.get('pay_to_submit','?')} pay-to-submit ditolak, {stats.get('new','?')} target baru, "
+                       f"run terakhir {stats.get('ts','?')}."),
+            "via": "template lokal (connector tidak tersedia)"}
 
 DEMO = [
     {"venue": "Immunefi", "slug": "demo-perp", "name": "Demo Perp (contoh)", "max_bounty": 250000,
@@ -208,4 +279,4 @@ DEMO = [
 if __name__ == "__main__":
     r = run(programs=DEMO) if "--demo" in sys.argv else run()
     print(r["digest"])
-    print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']}]", file=sys.stderr)
+    print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']} connector={r['connector']}]", file=sys.stderr)

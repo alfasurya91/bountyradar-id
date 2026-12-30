@@ -3,6 +3,8 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bountyradar"))
 os.environ["BOUNTYRADAR_STATE"] = tempfile.mktemp(suffix=".json")
 os.environ["BOUNTYRADAR_DIGEST"] = tempfile.mktemp(suffix=".md")
+os.environ["BOUNTYRADAR_HISTORY"] = tempfile.mktemp(suffix=".json")
+os.environ["BOUNTYRADAR_STATS"] = tempfile.mktemp(suffix=".json")
 import agent
 
 TODAY = date(2026, 12, 28)
@@ -35,7 +37,18 @@ def test_run_diff_and_digest():
 
 def test_connector_offline_fallback():
     os.environ.pop("CONNECTOR_GATEWAY_URL", None)
-    assert agent.connector_summary([P()]) is None
+    agent._GATEWAY = ""
+    text, how = agent.connector_summary(2, {"pay-to-submit": 1}, [])
+    assert text is None and "template" in how
+    a = agent.ask("berapa yang pay-to-submit?")
+    assert "pay-to-submit" in a["answer"]
+
+def test_history_and_stats():
+    agent.run(programs=[P(slug="h1"), P(slug="h2", pay_to_submit=True)], today=TODAY)
+    hist = agent.load_json(agent.HISTORY, [])
+    assert len(hist) >= 1 and hist[-1]["checked"] == 2
+    stats = agent.load_json(agent.STATS, {})
+    assert stats["pay_to_submit"] == 1 and stats["digest_sha256"]
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
