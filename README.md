@@ -53,3 +53,10 @@ Two connectors, both deny-by-default, both discovered the same way:
 - Immunefi + Sherlock only today; HackenProof/HackerOne block automated fetches (Cloudflare), Cantina/Bugcrowd are next.
 - A bounty listing is not money. The agent never submits reports, never signs, never pays fees — the human decides.
 - Scope hints are coarse; always verify scope and fees on the official page.
+
+## Update 2026-12-30 (judge-facing)
+- **Bilingual**: dashboard leads in English; ask-the-agent answers in the language of the question (EN/ID), via the OpenRouter connector.
+- **Check a program** (`GET /check?q=aave`): verdict + stamp from the last scan snapshot — the agent only judges what it actually scanned.
+- **Match my constraints** (`GET /match?skills=free%20no-kyc`): free / no-kyc / fresh / big over the scan snapshot; rejected programs stay visible with reasons.
+- **Voice brief** (`GET /voice`): Deepgram TTS through a Sprites connector, activates when Deepgram is connected; honest 503 with the brief text until then. Key never enters the Sprite.
+- Tests 8/8. Video demo: `demo-video.mp4`.

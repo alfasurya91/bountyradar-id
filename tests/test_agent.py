@@ -93,6 +93,21 @@ def test_box_archive_upsert_and_readback():
         agent._box_api, agent.box_gateway_url = real_api, real_gw
         os.environ["BOUNTYRADAR_BOX_ARCHIVE"] = "0"
 
+
+def test_check_and_match():
+    os.environ["BOUNTYRADAR_PROGRAMS"] = agent.PROGRAMS = tempfile.mktemp(suffix=".json")
+    agent.run(programs=[P(slug="alpha", name="Alpha Perp"), P(slug="fee2", name="Fee Trap", pay_to_submit=True)], today=TODAY)
+    c = agent.check_program("fee trap")
+    assert c["found"] and c["results"][0]["stamp"] == "DITOLAK: BAYAR DULU"
+    assert not agent.check_program("tidak-ada-xyz")["found"]
+    m = agent.match_skills("free")
+    assert len(m["results"]) == 1 and m["results"][0]["name"] == "Alpha Perp"
+
+def test_voice_honest_when_not_connected():
+    agent._GATEWAYS["deepgram"] = ""
+    audio, info = agent.voice_brief()
+    assert audio is None and info["connected"] is False and "BountyRadar" in info["text"]
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

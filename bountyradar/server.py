@@ -76,7 +76,7 @@ read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') el
 <meta name=viewport content="width=device-width,initial-scale=1"><title>BountyRadar ID</title><style>{CSS}</style>
 <div class=knit><div class=lights>🔴🟡🟢🔴🟡🟢🔴🟡🟢</div>
 <h1>🧶 BountyRadar ID</h1>
-<p>Personal agent di Fly Sprite buat satu bug bounty hunter Indonesia tanpa modal.
+<p><b>EN:</b> A personal agent on a Fly Sprite for one Indonesian bug-bounty hunter with no capital. It scans every 3 hours, rejects every pay-to-submit program, archives each digest to Box, and answers questions below — in English or Indonesian.</p><p>Personal agent di Fly Sprite buat satu bug bounty hunter Indonesia tanpa modal.
 Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan Bahasa Indonesia via Sprites connector OpenRouter, arsip digest harian ke Box via Sprites connector Box.</p></div>
 <main>
 <div class=hero>
@@ -89,6 +89,14 @@ Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan B
 <p><small>Contoh: "Berapa program yang harus bayar untuk submit?" — dijawab dari data scan via Sprites connector OpenRouter, kunci API tidak masuk Sprite.</small></p>
 <input id=q placeholder="Tanya soal hasil scan..."> <button onclick=ask()>Tanya</button>
 <div id=ans></div></div>
+<div class=ask><h2>🔎 Check a program / Cek program</h2>
+<p><small>Type a name from the last scan — the agent shows its verdict and why. It only judges what it actually scanned.</small></p>
+<input id=cq placeholder="e.g. a program name..."> <button onclick=check()>Check</button>
+<div id=cans></div></div>
+<div class=ask><h2>🎯 Match my constraints</h2>
+<p><small>Try <b>free</b>, <b>no-kyc</b>, <b>fresh</b>, <b>big</b> — or a program name. Rejected ones stay visible with the reason: that is the point.</small></p>
+<input id=mq placeholder="free no-kyc" value="free no-kyc"> <button onclick=match()>Match</button>
+<div id=mans></div></div>
 {box_panel}
 <h2>Digest terakhir</h2><pre>{html.escape(digest)}</pre>
 <p><a class=btn href=/run>Scan sekarang</a> <small>(hasil di-cache 10 menit, melindungi kredit connector)</small></p>
@@ -104,6 +112,14 @@ const a=document.getElementById('ans');a.textContent='Agent mikir...';
 try{{const r=await fetch('/ask?q='+encodeURIComponent(q));const d=await r.json();
 a.textContent=d.answer+'\\n\\n— via '+d.via;}}catch(e){{a.textContent='Gagal: '+e;}}}}
 document.getElementById('q').addEventListener('keydown',e=>{{if(e.key==='Enter')ask();}});
+async function check(){{const q=document.getElementById('cq').value.trim();if(!q)return;
+const a=document.getElementById('cans');a.textContent='Checking last scan...';
+try{{const r=await fetch('/check?q='+encodeURIComponent(q));const d=await r.json();
+a.textContent=d.found?d.results.map(x=>x.stamp+' — '+x.name+' ('+x.venue+') max $'+x.max_bounty+' launch '+(x.launch||'?')+' verdict: '+x.verdict).join('\n'):d.answer;}}catch(e){{a.textContent='Gagal: '+e;}}}}
+async function match(){{const q=document.getElementById('mq').value.trim();if(!q)return;
+const a=document.getElementById('mans');a.textContent='Matching...';
+try{{const r=await fetch('/match?skills='+encodeURIComponent(q));const d=await r.json();
+a.textContent=d.results.length?d.results.map(x=>x.name+' ('+x.venue+') max $'+x.max_bounty+' matched '+x.matched.join(',')+' — '+x.verdict).join('\n'):'No scanned program mentions those skills.';}}catch(e){{a.textContent='Gagal: '+e;}}}}
 </script></html>"""
 
 def evidence():
@@ -121,11 +137,15 @@ def evidence():
                           "oauth_token_on_sprite": False,
                           "archive": load_json(BOX_STATE, {}),
                           "note": "daily digest archived to Box folder, read back and hash-verified"},
+        "deepgram_connector": {"provider": "deepgram", "via": "Sprites connector gateway",
+                          "gateway_configured": bool(agent.deepgram_gateway_url()),
+                          "api_key_on_sprite": False,
+                          "note": "voice brief at /voice activates when Deepgram is connected; honest 503 until then"},
         "secret_env_vars_on_sprite": env_names,
         "last_run": stats,
         "runs_recorded": len(load_json(HISTORY, [])),
         "scan_schedule": "every 3 hours (Sprite automation) + cached manual /run",
-        "verify": ["curl /healthz", "curl /evidence", "curl /box-archive", "open / and ask the agent a question"],
+        "verify": ["curl /healthz", "curl /evidence", "curl /box-archive", "curl '/check?q=<program>'", "curl '/match?skills=solidity'", "open / and ask the agent a question in English or Indonesian"],
     }
 
 class H(BaseHTTPRequestHandler):
@@ -161,6 +181,18 @@ class H(BaseHTTPRequestHandler):
                     self._send(body, ctype="text/plain; charset=utf-8")
         elif u.path == "/evidence":
             self._send(json.dumps(evidence(), indent=1, ensure_ascii=False), ctype="application/json")
+        elif u.path == "/check":
+            q = (parse_qs(u.query).get("q") or [""])[0]
+            self._send(json.dumps(agent.check_program(q), ensure_ascii=False), ctype="application/json")
+        elif u.path == "/match":
+            q = (parse_qs(u.query).get("skills") or [""])[0]
+            self._send(json.dumps(agent.match_skills(q), ensure_ascii=False), ctype="application/json")
+        elif u.path == "/voice":
+            audio, info = agent.voice_brief()
+            if audio:
+                self._send(audio, ctype="audio/mpeg")
+            else:
+                self._send(json.dumps(info, ensure_ascii=False), 503, "application/json")
         elif u.path == "/ask":
             q = (parse_qs(u.query).get("q") or [""])[0].strip()
             now = time.time()

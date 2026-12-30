@@ -24,6 +24,7 @@ HISTORY = os.environ.get("BOUNTYRADAR_HISTORY", "data/history.json")
 STATS = os.environ.get("BOUNTYRADAR_STATS", "data/stats.json")
 BOX_STATE = os.environ.get("BOUNTYRADAR_BOX_STATE", "data/box.json")
 BOX_FOLDER = os.environ.get("BOUNTYRADAR_BOX_FOLDER", "BountyRadar ID")
+PROGRAMS = os.environ.get("BOUNTYRADAR_PROGRAMS", "data/programs.json")
 LANES = ("solidity", "evm", "ethereum", "smart contract", "go ", "golang", "rust", "node", "client")
 OUT_LANES = ("solana", "move", "cairo", "clarity", "sui", "near")
 
@@ -376,6 +377,8 @@ def run(programs=None, today=None):
     lines += ["", "_Entry/bounty bukan uang. Verifikasi scope dan fee di halaman resmi sebelum kerja._"]
     text = "\n".join(lines) + "\n"
     _write(DIGEST, text)
+    _write(PROGRAMS, json.dumps([{**{k: p.get(k) for k in ("venue","slug","name","max_bounty","launch","pay_to_submit","paused","invite_only","kyc","url","scope_hint")},
+                                  "verdict": qualify(p, today=today)[1]} for p in programs], indent=1, ensure_ascii=False))
     save_seen(seen | {p["slug"] for p in fresh})
     box = archive_to_box(text, now=now)
     stats = {"ts": now_s, "checked": len(programs), "pay_to_submit": pay,
@@ -397,8 +400,10 @@ def ask(question):
         with open(DIGEST) as f: digest = f.read()[:3000]
     except Exception:
         digest = "(belum ada digest)"
+    english = not any(w in question.lower() for w in ("berapa","apa","yang","tidak","kenapa","siapa","kapan","bagaimana","tolong"))
+    lang = "in English" if english else "dalam Bahasa Indonesia"
     prompt = ("Kamu BountyRadar ID, agent bug bounty hunter Indonesia. Jawab pertanyaan juri/pengunjung "
-              "dalam Bahasa Indonesia singkat (maksimal 5 baris), hanya dari data scan berikut, jujur, "
+              f"{lang} singkat (maksimal 5 baris), hanya dari data scan berikut, jujur, "
               "jangan janjikan uang, jangan mengarang program yang tidak ada di data.\n"
               f"Statistik terakhir: {json.dumps(stats, ensure_ascii=False)}\n"
               f"Riwayat run: {json.dumps(hist, ensure_ascii=False)}\nDigest:\n{digest}\n\nPertanyaan: {question[:500]}")
@@ -429,3 +434,84 @@ if __name__ == "__main__":
         r = run()
     print(r["digest"])
     print(f"[checked={r['checked']} qualified={r['qualified']} new={r['new']} connector={r['connector']}]", file=sys.stderr)
+
+
+# --- Interactive checks for judges -----------------------------------------
+def load_programs():
+    return load_json(PROGRAMS, [])
+
+def check_program(query):
+    """Look a program up in the last scan snapshot and show the verdict.
+    Honest: only knows what the last scan saw."""
+    q = (query or "").strip().lower()
+    if not q:
+        return {"found": False, "answer": "Type a program name from the last scan."}
+    progs = load_programs()
+    hits = [p for p in progs if q in (p.get("name","") + " " + p.get("slug","")).lower()]
+    if not hits:
+        return {"found": False, "scanned": len(progs),
+                "answer": f"'{query}' is not in the last scan of {len(progs)} programs (Immunefi + Sherlock). "
+                          "The agent only judges what it actually scanned — no guessing."}
+    out = []
+    for p in hits[:5]:
+        v = p.get("verdict", "?")
+        out.append({"name": p["name"], "venue": p["venue"], "max_bounty": p["max_bounty"],
+                    "launch": p["launch"], "pay_to_submit": p["pay_to_submit"], "kyc": p["kyc"],
+                    "verdict": v, "stamp": "DITOLAK: BAYAR DULU" if v == "pay-to-submit" else ("LOLOS" if v == "lolos" else "DITOLAK"),
+                    "url": p["url"]})
+    return {"found": True, "results": out}
+
+def match_skills(skills):
+    """Rank scanned programs against the hunter's constraints/skills.
+    Constraints understood: free (not pay-to-submit), no-kyc, fresh
+    (launch <=14 days), big (max >= $100k); other words match program
+    names. Rejected programs stay visible with their reason — the point
+    is showing how few survive. Local match over the scan snapshot,
+    labelled honestly (no vector-DB claim)."""
+    wanted = [w.strip().lower() for w in (skills or "").replace(",", " ").split() if w.strip()]
+    if not wanted:
+        return {"results": [], "answer": "Type constraints, e.g. free no-kyc"}
+    today = datetime.now(WIB).date()
+    def ok(p, w):
+        if w in ("free", "gratis"): return not p["pay_to_submit"]
+        if w in ("no-kyc", "nokyc"): return not p["kyc"]
+        if w in ("big", "besar"): return (p["max_bounty"] or 0) >= 100000
+        if w in ("fresh", "baru"):
+            try: return (today - datetime.fromisoformat(p["launch"]).date()).days <= 14
+            except Exception: return False
+        return w in (p.get("name","") + " " + p.get("slug","")).lower()
+    scored = []
+    for p in load_programs():
+        hits = [w for w in wanted if ok(p, w)]
+        if hits:
+            scored.append((len(hits), p.get("max_bounty") or 0, p, hits))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return {"skills": wanted, "scanned": len(load_programs()), "results": [
+        {"name": p["name"], "venue": p["venue"], "max_bounty": p["max_bounty"],
+         "matched": hits, "verdict": p.get("verdict","?"), "url": p["url"]}
+        for _, _, p, hits in scored[:8]]}
+
+def deepgram_gateway_url():
+    return _discover_gateway("deepgram", "DEEPGRAM_GATEWAY_URL")
+
+def voice_brief():
+    """Spoken 20-second brief via the Deepgram Sprites connector (TTS).
+    Activates only when the user connects Deepgram; until then it reports
+    honestly instead of faking audio. Key never enters the Sprite."""
+    stats = load_json(STATS, {})
+    text = (f"BountyRadar ID. Last scan {stats.get('ts','unknown')}. "
+            f"{stats.get('checked','?')} programs checked, {stats.get('pay_to_submit','?')} charge a fee to submit "
+            f"and were rejected, {stats.get('new','?')} new targets passed. "
+            "The agent stays silent when nothing qualifies.")
+    base = deepgram_gateway_url()
+    if not base:
+        return None, {"connected": False, "text": text,
+                      "note": "Deepgram connector not connected yet — connect it in the Fly dashboard to enable the voice brief."}
+    url = base + "/v1/speak?model=aura-2-thalia-en"
+    req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read(), {"connected": True, "text": text}
+    except Exception as e:
+        return None, {"connected": True, "text": text, "error": str(e)[:200]}
