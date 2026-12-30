@@ -119,6 +119,8 @@ read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') el
         <button class=chip onclick="mark('{cid}','dismissed')">✕ Dismiss</button>
         <button class=chip onclick="document.getElementById('chk-{cid}').style.display='block'">☑ Checklist</button>
         <button class=chip onclick="plan('{html.escape(c['name'])}','{cid}')">🗺 Hunting Plan</button>
+        <button class=chip onclick="mark('{cid}','useful')">👍 Useful</button>
+        <button class=chip onclick="mark('{cid}','not-useful')">👎 Not useful</button>
         <span id="st-{cid}"></span>
         <div id="plan-{cid}" style="white-space:pre-wrap"></div>
         <div id="chk-{cid}" style="display:none"><small>☐ Verify scope on official page ☐ Confirm $0 fee ☐ Check duplicate reports ☐ KYC payout ready ☐ Human decides — agent never submits</small></div>
@@ -129,7 +131,11 @@ read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') el
                    f"<td>{h.get('new','?')}</td><td>{'connector' if h.get('connector') else 'template'}</td></tr>"
                    for h in hist) or "<tr><td colspan=6>belum ada riwayat</td></tr>"
     return f"""<!doctype html><html lang=id><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>BountyRadar ID</title><style>{CSS}</style>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=description content="Don't pay to hunt. 149 programs scanned, 141 pay-to-submit rejected, 7 free ranked with hunting plans.">
+<meta property="og:title" content="BountyRadar ID — Don't pay to hunt">
+<meta property="og:description" content="149 scanned · 141 pay-to-submit rejected · 7 free Best Opportunities · Box hash-verified · two-way Deepgram voice">
+<meta property="og:type" content="website"><title>BountyRadar ID — Don't pay to hunt</title><style>{CSS}</style>
 <div class=marquee><div>🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄&nbsp;</div></div>
 <div class=knit><div class=lights>🔴🟡🟢🔵🟣🔴🟡🟢🔵🟣🔴</div>
 <h1>🧶 BountyRadar ID</h1><p style="font-size:1.15rem"><b>Don't pay to hunt. Find the right target. Hunt smarter.</b></p>
@@ -141,7 +147,7 @@ Scan Immunefi + Sherlock tiap 3 jam, tolak semua yang pay-to-submit, ringkasan B
 <div class=stat><div class=stamp>DITOLAK: BAYAR DULU</div><b>{pay}</b><span>pay-to-submit ({pct})</span></div>
 <div class=stat><b>{new}</b><span>fresh targets passed</span></div>
 </div>
-<p><small>Next automatic scan in <b id=countdown>…</b> · Run terakhir: {html.escape(str(ts))} · scan otomatis tiap 3 jam · ringkasan: {html.escape(str(stats.get('connector_how','-')))}</small></p>
+<p><a class=btn href="/?tour=1">▶ Judge tour (60s)</a></p><p><small>Freshness: <b id=fresh>last scan {ts}</b> · Next automatic scan in <b id=countdown>…</b> · Run terakhir: {html.escape(str(ts))} · scan otomatis tiap 3 jam · ringkasan: {html.escape(str(stats.get('connector_how','-')))}</small></p>
 <div class=ask><h2>🎅 Tanya agent-nya</h2>
 <p><small>Contoh: "Berapa program yang harus bayar untuk submit?" — dijawab dari data scan via Sprites connector OpenRouter, kunci API tidak masuk Sprite.</small></p>
 <div><button class=chip onclick="chip(this)">How many programs charge a fee to submit?</button>
@@ -176,6 +182,12 @@ Save / Watch / Dismiss is your shortlist in your browser. Checklist before any w
 <label>Fee per report: <b id=feeval>$15</b></label>
 <input type=range id=fee min=1 max=100 value=15 oninput=feecalc()>
 <div id=feeans></div></div>
+<div class=ask><h2>🗂 Program explorer — all {checked} from the last scan</h2>
+<p><small>Search, filter, sort. Rejected stay visible with the reason.</small></p>
+<input id=exq placeholder="search program..."> <select id=exf><option value="">all verdicts</option>
+<option value="pay-to-submit">pay-to-submit</option><option value="watchlist">watchlist</option>
+<option value="lolos">fresh passed</option><option value="paused">paused</option></select>
+<button onclick=explore()>Explore</button><div id=exans></div></div>
 <div class=ask><h2>🧱 The wall of {pay} rejections</h2>
 <p><small>Every name below charged a fee to submit in the last scan. The agent stamped them all.</small></p>
 <div class=wall>{wall}</div></div>
@@ -227,6 +239,23 @@ if(!d.found){{a.textContent=d.answer;return;}}const p=d.plan;
 a.textContent='🗺 Hunting Plan — '+p.program+' (grade '+p.grade+', score '+p.score+')\nScope: '+p.scope.join('; ')
 +'\nBug classes: '+p.bug_classes.join(', ')+'\nTools: '+p.tools.join(', ')
 +'\nSteps:\n'+p.steps.join('\n');}}catch(e){{a.textContent='Gagal: '+e;}}}}
+async function explore(){{const q=document.getElementById('exq').value.toLowerCase();
+const f=document.getElementById('exf').value;const a=document.getElementById('exans');
+a.textContent='Loading scan snapshot...';
+try{{const r=await fetch('/programs');const d=await r.json();
+const rows=d.programs.filter(p=>(!q||p.name.toLowerCase().includes(q))&&(!f||p.verdict.startsWith(f)))
+.sort((x,y)=>y.max_bounty-x.max_bounty).slice(0,25);
+a.innerHTML=rows.length?rows.map(p=>'<div>'+p.name+' — $'+Number(p.max_bounty).toLocaleString()+' · '+p.verdict+'</div>').join('')
+:'No program matches in the last scan.';}}catch(e){{a.textContent='Gagal: '+e;}}}}
+if(new URLSearchParams(location.search).get('tour')){{
+const steps=['149 scanned, 141 pay-to-submit rejected — the hero numbers','Best Opportunities: 7 free programs, scored, with hunting plans','Ask the agent by text or voice (Deepgram STT in, TTS out)','Fee slider: $2,115 vs a $0 budget','Box archive read-back, hash-verified — curl /evidence yourself'];
+let i=0;const box=document.createElement('div');
+box.style.cssText='position:fixed;bottom:1rem;left:1rem;right:1rem;background:#7f1d1d;border:3px dashed #fde68a;border-radius:14px;padding:1rem;z-index:99';
+document.body.appendChild(box);
+const show=()=>{{box.innerHTML='<b>Judge tour '+(i+1)+'/'+steps.length+'</b><br>'+steps[i]
++'<br><button onclick="tourNext()">Next</button> <button onclick="tourEnd()">End tour</button>';}};
+window.tourNext=()=>{{i++;if(i>=steps.length){{box.remove();}}else show();}};
+window.tourEnd=()=>box.remove();show();}}
 function chip(b){{document.getElementById('q').value=b.textContent;ask();}}
 async function feecalc(){{const f=document.getElementById('fee').value;
 document.getElementById('feeval').textContent='$'+f;
@@ -307,6 +336,8 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/match":
             q = (parse_qs(u.query).get("skills") or [""])[0]
             self._send(json.dumps(agent.match_skills(q), ensure_ascii=False), ctype="application/json")
+        elif u.path == "/programs":
+            self._send(json.dumps({"programs": agent.load_programs()}, ensure_ascii=False), ctype="application/json")
         elif u.path == "/plan":
             q = (parse_qs(u.query).get("q") or [""])[0]
             self._send(json.dumps(agent.plan_for(q), ensure_ascii=False), ctype="application/json")
