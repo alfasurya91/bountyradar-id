@@ -1,4 +1,4 @@
-# BountyRadar ID 🧶 — 149 programs scanned, 141 pay-to-submit (94.6%), 0 passed
+# BountyRadar ID 🧶 — 149 scanned, 141 pay-to-submit (94.6%), 0 fresh passed, 7 free watchlist
 
 **Don't pay to hunt. Find the right target. Hunt smarter.** A personal agent on a Fly.io Sprite for one Indonesian hunter with no capital.
 
@@ -8,7 +8,7 @@ Built for Fly.io Hack-mas 2026 (Dec 26, 2026 – Jan 1, 2027). Runs on a Sprite,
 
 ## The problem, with exact numbers
 
-Live scan 2026-12-30 10:11 WIB: **149 programs checked, 141 pay-to-submit (94.6%), 1 paused, 7 stale launches, 0 new programs passed the filters.** That is the daily reality of a solo hunter with no capital: most "opportunities" now charge a submission fee, and the free ones get picked clean in their first days. Checking venues by hand every few hours is the job. So the agent does it — every 3 hours, on its Sprite, and stays silent when nothing qualifies.
+Verified live 2026-12-30 (rescans every 3 hours): **149 programs checked, 141 pay-to-submit (94.6%), 1 paused, 0 fresh targets passed, 7 free active programs ranked on the watchlist.** That is the daily reality of a solo hunter with no capital: most "opportunities" now charge a submission fee, and the free ones get picked clean in their first days. Checking venues by hand every few hours is the job. So the agent does it — every 3 hours, on its Sprite, and stays silent when nothing qualifies.
 
 ## What it does
 
@@ -27,6 +27,11 @@ curl https://http--bountyradar--default--bima-125.sprites.app/healthz    # ok
 curl https://http--bountyradar--default--bima-125.sprites.app/evidence   # connector, last run, digest hash, secret env vars on Sprite: []
 curl "https://http--bountyradar--default--bima-125.sprites.app/ask?q=Berapa%20yang%20pay-to-submit%3F"
 curl https://http--bountyradar--default--bima-125.sprites.app/box-archive   # digest-latest.md read back live from Box
+curl https://http--bountyradar--default--bima-125.sprites.app/watchlist     # 7 free Best Opportunities, scored
+curl "https://http--bountyradar--default--bima-125.sprites.app/semantic?q=free%20solidity%20bounty%20no%20kyc"  # Pinecone memory
+curl https://http--bountyradar--default--bima-125.sprites.app/pinecone      # index ready, 152 vectors
+curl https://http--bountyradar--default--bima-125.sprites.app/voice -o brief.mp3  # Deepgram TTS brief
+curl "https://http--bountyradar--default--bima-125.sprites.app/fee?fee=15"  # 141 x $15 = $2,115 vs a $0 budget
 ```
 
 ## Run it
@@ -38,7 +43,7 @@ python3 tests/test_agent.py           # 17 tests
 cd bountyradar && PORT=8080 python3 server.py
 ```
 
-Verified 2026-12-30: tests 17/17 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 0 qualified) with a real connector-generated Indonesian summary; `/ask` answered from scan data via the connector; `/evidence` shows `gateway_configured: true`, `api_key_on_sprite: false`, no secret env vars.
+Verified 2026-12-30: tests 17/17 pass; live scan in the Sprite checked 149 programs (141 pay-to-submit rejected, 1 paused, 0 fresh targets, 7 free watchlist) with a real connector-generated Indonesian summary; all four connectors live (OpenRouter, Box, Deepgram, Pinecone); `/ask`, `/check`, `/match`, `/semantic`, `/voice`, `/box-archive` all answered live; `/evidence` shows every `gateway_configured: true`, every `api_key_on_sprite: false`, no secret env vars.
 
 ## Connector setup (on the Sprite)
 

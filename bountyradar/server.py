@@ -137,8 +137,16 @@ read-back cocok dengan digest: <b>{'ya' if box.get('readback_matches_digest') el
 <meta name=description content="Don't pay to hunt. 149 programs scanned, 141 pay-to-submit rejected, 7 free ranked with hunting plans.">
 <meta property="og:title" content="BountyRadar ID — Don't pay to hunt">
 <meta property="og:description" content="149 scanned · 141 pay-to-submit rejected · 7 free Best Opportunities · Box hash-verified · two-way Deepgram voice · Pinecone semantic memory">
-<meta property="og:type" content="website"><title>BountyRadar ID — Don't pay to hunt</title><style>{CSS}</style>
-<div class=marquee><div>🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 PASSED 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄&nbsp;</div></div>
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://http--bountyradar--default--bima-125.sprites.app/">
+<meta property="og:image" content="https://http--bountyradar--default--bima-125.sprites.app/cover.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="BountyRadar ID — Don't pay to hunt">
+<meta name="twitter:description" content="149 scanned · 141 pay-to-submit rejected · 7 free Best Opportunities · Box hash-verified · two-way Deepgram voice · Pinecone semantic memory">
+<meta name="twitter:image" content="https://http--bountyradar--default--bima-125.sprites.app/cover.png">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧶</text></svg>">
+<title>BountyRadar ID — Don't pay to hunt</title><style>{CSS}</style>
+<div class=marquee><div>🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 FRESH PASSED 🎄 7 FREE WATCHLIST 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄 141 PAY-TO-SUBMIT REJECTED 🎄 0 FRESH PASSED 🎄 7 FREE WATCHLIST 🎄 SCAN EVERY 3 HOURS 🎄 ARCHIVED TO BOX 🎄 HASH-VERIFIED 🎄&nbsp;</div></div>
 <div class=knit><div class=lights>🔴🟡🟢🔵🟣🔴🟡🟢🔵🟣🔴</div>
 <h1>🧶 BountyRadar ID</h1><p style="font-size:1.15rem"><b>Don't pay to hunt. Find the right target. Hunt smarter.</b></p>
 <p><b>EN:</b> A personal agent on a Fly Sprite for one Indonesian bug-bounty hunter with no capital. It scans every 3 hours, rejects every pay-to-submit program, archives each digest to Box, and answers questions below — in English or Indonesian.</p><p>Personal agent di Fly Sprite buat satu bug bounty hunter Indonesia tanpa modal.
@@ -332,6 +340,16 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/healthz":
             self._send(b"ok", ctype="text/plain")
+        elif u.path == "/cover.png":
+            for cand in ("cover.png", "../x-cover.png", "x-cover.png",
+                         os.path.join(os.path.dirname(os.path.abspath(__file__)), "cover.png"),
+                         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "x-cover.png")):
+                try:
+                    with open(cand, "rb") as f:
+                        self._send(f.read(), ctype="image/png"); return
+                except Exception:
+                    continue
+            self._send(b"cover not found", 404, "text/plain")
         elif u.path == "/box-archive":
             now = time.time()
             with _lock:
