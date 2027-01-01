@@ -429,7 +429,7 @@ def archive_to_box(digest_text, now=None):
             "watchlist_file_id": watch_file["id"], "watchlist_file_name": "watchlist-latest.md", "watchlist_count": len(watch_cards),
             "size": daily.get("size", len(content)),
             "modified_at": daily.get("modified_at", ""),
-            "readback_sha256": hashlib.sha256(back.encode()).hexdigest()[:16],
+            "readback_sha256": hashlib.sha256(back.encode()).hexdigest(),
             "readback_matches_digest": back == digest_text,
             "readback_first_line": back.splitlines()[0] if back.splitlines() else "",
         })
@@ -505,11 +505,29 @@ def load_json(path, default):
         return default
 
 def run(programs=None, today=None):
-    if programs is None:
+    live_scan = programs is None
+    if live_scan:
         programs = []
         for fn in (scan_immunefi, scan_sherlock):
             try: programs += fn()
             except Exception as e: print(f"scan {fn.__name__} gagal: {e}", file=sys.stderr)
+        # Guard: a failed/empty parse must never overwrite the last good
+        # snapshot, digest, Box archive, or Pinecone index (judging safety).
+        # A healthy live scan sees ~149 Immunefi programs; <50 = parse broke.
+        if len(programs) < 50 and load_programs():
+            msg = (f"scan live hanya {len(programs)} program (<50) — parser "
+                   "kemungkinan gagal; snapshot lama dipertahankan, tidak ditimpa")
+            print(msg, file=sys.stderr)
+            stats = load_json(STATS, {})
+            try:
+                with open(DIGEST) as f: old_digest = f.read()
+            except Exception:
+                old_digest = ""
+            return dict(stats, digest=old_digest, error=msg,
+                        checked=stats.get("checked", len(programs)),
+                        qualified=stats.get("qualified", 0),
+                        new=stats.get("new", 0),
+                        connector=stats.get("connector", False))
     seen = load_seen()
     fresh, rejected = [], {}
     for p in programs:
@@ -566,7 +584,7 @@ def run(programs=None, today=None):
              "qualified": len(targets), "watchlist": len(watch), "new": len(new), "rejected": rejected,
              "connector": bool(summary), "connector_how": how,
              "box_archive": box, "pinecone_indexing": pine, "monitoring_changes": changes,
-             "digest_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
+             "digest_sha256": hashlib.sha256(text.encode()).hexdigest()}
     _write(STATS, json.dumps(stats, indent=1, ensure_ascii=False))
     hist = load_json(HISTORY, [])
     hist.append(stats)

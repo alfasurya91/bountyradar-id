@@ -29,7 +29,7 @@ curl "https://http--bountyradar--default--bima-125.sprites.app/ask?q=Berapa%20ya
 curl https://http--bountyradar--default--bima-125.sprites.app/box-archive   # digest-latest.md read back live from Box
 curl https://http--bountyradar--default--bima-125.sprites.app/watchlist     # 7 free Best Opportunities, scored
 curl "https://http--bountyradar--default--bima-125.sprites.app/semantic?q=free%20solidity%20bounty%20no%20kyc"  # Pinecone memory
-curl https://http--bountyradar--default--bima-125.sprites.app/pinecone      # index ready, 152 vectors
+curl https://http--bountyradar--default--bima-125.sprites.app/pinecone      # index ready, 155 vectors and growing every scan (149 programs + digests)
 curl https://http--bountyradar--default--bima-125.sprites.app/voice -o brief.mp3  # Deepgram TTS brief
 curl "https://http--bountyradar--default--bima-125.sprites.app/fee?fee=15"  # 141 x $15 = $2,115 vs a $0 budget
 ```

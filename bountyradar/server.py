@@ -317,7 +317,7 @@ def evidence():
         "deepgram_connector": {"provider": "deepgram", "via": "Sprites connector gateway",
                           "gateway_configured": bool(agent.deepgram_gateway_url()),
                           "api_key_on_sprite": False,
-                          "note": "voice brief at /voice: Deepgram TTS (aura-2-thalia-en) via gateway, cached per scan so repeat clicks do not re-bill"},
+                          "note": "two-way voice via gateway: Deepgram TTS out at /voice (aura-2-thalia-en, cached per scan so repeat clicks do not re-bill) + Deepgram STT in at POST /stt (mic button, rate-limited, 2MB cap)"},
         "pinecone_connector": agent.pinecone_status(),
         "secret_env_vars_on_sprite": env_names,
         "last_run": stats,
